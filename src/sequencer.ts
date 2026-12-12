@@ -1,0 +1,784 @@
+import { Midi } from '@tonejs/midi';
+import {
+  GM_INSTRUMENTS,
+  InstrumentPreset,
+  LowLatencyAudioEngine,
+  findInstrumentByProgram,
+} from './audio';
+
+export interface SequencerNote {
+  id: string;
+  note: number;
+  velocity: number; // 0..127
+  startTime: number; // seconds at referenceBpm
+  duration: number; // seconds at referenceBpm
+  channel: number; // 0..15
+}
+
+export interface TrackState {
+  channel: number;
+  name: string;
+  instrumentId: string;
+  volume: number;
+  muted: boolean;
+  solo: boolean;
+  armed: boolean;
+  notes: SequencerNote[];
+}
+
+export type QuantizeGrid = 'off' | '1/4' | '1/8' | '1/16';
+
+export interface TransportSnapshot {
+  isPlaying: boolean;
+  isRecording: boolean;
+  playheadSec: number;
+  totalDurationSec: number;
+  referenceDurationSec: number;
+  bpm: number;
+  metronomeEnabled: boolean;
+  quantize: QuantizeGrid;
+  loopEnabled: boolean;
+  currentBar: number;
+  currentBeat: number;
+}
+
+interface PendingRecordedNote {
+  note: number;
+  velocity: number;
+  startSec: number;
+}
+
+const DEFAULT_CHANNEL_INSTRUMENTS: string[] = [
+  'acoustic_grand_piano', // Ch 1
+  'electric_piano_1',     // Ch 2
+  'synth_bass_1',         // Ch 3
+  'lead_2_sawtooth',      // Ch 4
+  'string_ensemble_1',    // Ch 5
+  'acoustic_guitar_nylon',// Ch 6
+  'drawbar_organ',        // Ch 7
+  'pad_2_warm',           // Ch 8
+  'trumpet',              // Ch 9
+  'standard_drum_kit',    // Ch 10 (GM Drums)
+  'marimba',              // Ch 11
+  'tenor_sax',            // Ch 12
+  'flute',                // Ch 13
+  'electric_guitar_clean',// Ch 14
+  'acoustic_bass',        // Ch 15
+  'harpsichord',          // Ch 16
+];
+
+let noteIdCounter = 1;
+function nextNoteId(): string {
+  return `n_${noteIdCounter++}`;
+}
+
+export function getInstrumentById(id: string): InstrumentPreset {
+  return GM_INSTRUMENTS.find((inst) => inst.id === id) ?? GM_INSTRUMENTS[0];
+}
+
+export class SixteenTrackSequencer {
+  private audio: LowLatencyAudioEngine;
+  private tracks: TrackState[];
+  private bpm = 120;
+  private referenceBpm = 120;
+  private isPlaying = false;
+  private isRecording = false;
+  private metronomeEnabled = true;
+  private loopEnabled = false;
+  private quantize: QuantizeGrid = '1/16';
+
+  private playheadSec = 0; // Song position in real seconds at current bpm
+  private lastTickPerformanceMs = 0;
+  private lastScheduledSongSec = 0;
+  private nextMetroBeat = 0;
+  private schedulerTimer: number | null = null;
+
+  private scheduledNoteIds = new Set<string>();
+  private activePlaybackNotes = new Map<number, number>(); // midiNote -> refCount
+  private activeLiveNotes = new Map<number, number>(); // midiNote -> refCount
+  private pendingRecordedNotes = new Map<number, PendingRecordedNote>();
+  private activeVisualTimeouts: number[] = [];
+
+  private listeners = new Set<() => void>();
+  private visualListeners = new Set<() => void>();
+
+  constructor(audio: LowLatencyAudioEngine) {
+    this.audio = audio;
+    this.tracks = Array.from({ length: 16 }, (_, ch) => ({
+      channel: ch,
+      name: ch === 9 ? 'Drums' : `Track ${ch + 1}`,
+      instrumentId: DEFAULT_CHANNEL_INSTRUMENTS[ch] ?? 'acoustic_grand_piano',
+      volume: 0.82,
+      muted: false,
+      solo: false,
+      armed: ch === 0,
+      notes: [],
+    }));
+  }
+
+  public subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  public subscribeVisuals(listener: () => void): () => void {
+    this.visualListeners.add(listener);
+    return () => this.visualListeners.delete(listener);
+  }
+
+  private emit(): void {
+    for (const l of this.listeners) l();
+  }
+
+  private emitVisuals(): void {
+    for (const l of this.visualListeners) l();
+  }
+
+  public getTracks(): TrackState[] {
+    return this.tracks;
+  }
+
+  public getArmedTracks(): TrackState[] {
+    const armed = this.tracks.filter((t) => t.armed);
+    return armed.length > 0 ? armed : [this.tracks[0]];
+  }
+
+  public getPrimaryArmedTrack(): TrackState {
+    return this.getArmedTracks()[0];
+  }
+
+  public getActiveVisualNotes(): Set<number> {
+    const result = new Set<number>();
+    for (const [note, count] of this.activeLiveNotes) {
+      if (count > 0) result.add(note);
+    }
+    for (const [note, count] of this.activePlaybackNotes) {
+      if (count > 0) result.add(note);
+    }
+    return result;
+  }
+
+  public getTransport(): TransportSnapshot {
+    const referenceDurationSec = this.getReferenceDurationSec();
+    const totalDurationSec = referenceDurationSec * (this.referenceBpm / this.bpm);
+    const beatSec = 60 / this.bpm;
+    const totalBeats = this.playheadSec / beatSec;
+    const currentBar = Math.floor(totalBeats / 4) + 1;
+    const currentBeat = Math.floor(totalBeats % 4) + 1;
+
+    return {
+      isPlaying: this.isPlaying,
+      isRecording: this.isRecording,
+      playheadSec: this.playheadSec,
+      totalDurationSec,
+      referenceDurationSec,
+      bpm: this.bpm,
+      metronomeEnabled: this.metronomeEnabled,
+      quantize: this.quantize,
+      loopEnabled: this.loopEnabled,
+      currentBar,
+      currentBeat,
+    };
+  }
+
+  public getReferenceDurationSec(): number {
+    let maxEnd = 0;
+    for (const track of this.tracks) {
+      for (const n of track.notes) {
+        const end = n.startTime + n.duration;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    return maxEnd;
+  }
+
+  public getTotalDurationSec(): number {
+    return this.getReferenceDurationSec() * (this.referenceBpm / this.bpm);
+  }
+
+  public setBpm(nextBpm: number): void {
+    const clamped = Math.max(40, Math.min(240, Math.round(nextBpm)));
+    if (clamped === this.bpm) return;
+    const ratio = this.bpm / clamped;
+    this.playheadSec *= ratio;
+    this.lastScheduledSongSec *= ratio;
+    this.bpm = clamped;
+    const beatSec = 60 / this.bpm;
+    this.nextMetroBeat = Math.ceil(this.playheadSec / beatSec);
+    this.emit();
+  }
+
+  public setMetronomeEnabled(enabled: boolean): void {
+    this.metronomeEnabled = enabled;
+    this.emit();
+  }
+
+  public setLoopEnabled(enabled: boolean): void {
+    this.loopEnabled = enabled;
+    this.emit();
+  }
+
+  public setQuantize(quantize: QuantizeGrid): void {
+    this.quantize = quantize;
+    this.emit();
+  }
+
+  public setTrackInstrument(channel: number, instrumentId: string): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    track.instrumentId = instrumentId;
+    const inst = getInstrumentById(instrumentId);
+    void this.audio.preloadInstrument(inst);
+    this.emit();
+  }
+
+  public setTrackVolume(channel: number, volume: number): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    track.volume = Math.max(0, Math.min(1, volume));
+    this.audio.updateChannelMix(channel, track.volume, track.muted, track.solo);
+    this.emit();
+  }
+
+  public toggleTrackMute(channel: number): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    track.muted = !track.muted;
+    this.audio.updateChannelMix(channel, track.volume, track.muted, track.solo);
+    if (track.muted) {
+      this.audio.panic(channel);
+    }
+    this.emit();
+  }
+
+  public toggleTrackSolo(channel: number): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    track.solo = !track.solo;
+    this.audio.updateChannelMix(channel, track.volume, track.muted, track.solo);
+    const anySolo = this.tracks.some((t) => t.solo);
+    for (const t of this.tracks) {
+      const audible = !t.muted && (!anySolo || t.solo);
+      if (!audible) {
+        this.audio.panic(t.channel);
+      }
+    }
+    this.emit();
+  }
+
+  public setTrackArmed(channel: number, exclusive = true): void {
+    if (exclusive) {
+      for (const t of this.tracks) {
+        t.armed = t.channel === channel;
+      }
+    } else {
+      const track = this.tracks[channel];
+      if (track) track.armed = !track.armed;
+    }
+    const primary = this.getPrimaryArmedTrack();
+    void this.audio.preloadInstrument(getInstrumentById(primary.instrumentId));
+    this.emit();
+  }
+
+  public clearTrack(channel: number): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    track.notes = [];
+    this.emit();
+  }
+
+  public clearAllTracks(): void {
+    this.stop();
+    for (const track of this.tracks) {
+      track.notes = [];
+      track.name = track.channel === 9 ? 'Drums' : `Track ${track.channel + 1}`;
+    }
+    this.emit();
+  }
+
+  public handleLiveNoteOn(note: number, velocity: number, sourceChannel?: number): void {
+    this.audio.ensureContext();
+    this.activeLiveNotes.set(note, (this.activeLiveNotes.get(note) ?? 0) + 1);
+    this.emitVisuals();
+
+    // Route live input to armed tracks (or specific MIDI channel if multi-timbral hardware)
+    const targetTracks =
+      sourceChannel !== undefined && this.tracks[sourceChannel]?.armed
+        ? [this.tracks[sourceChannel]]
+        : this.getArmedTracks();
+
+    for (const track of targetTracks) {
+      const inst = getInstrumentById(track.instrumentId);
+      this.audio.noteOn(track.channel, note, velocity, inst);
+    }
+
+    if (this.isRecording && this.isPlaying) {
+      this.pendingRecordedNotes.set(note, {
+        note,
+        velocity,
+        startSec: this.playheadSec,
+      });
+    }
+  }
+
+  public handleLiveNoteOff(note: number): void {
+    const count = (this.activeLiveNotes.get(note) ?? 1) - 1;
+    if (count <= 0) {
+      this.activeLiveNotes.delete(note);
+    } else {
+      this.activeLiveNotes.set(note, count);
+    }
+    this.emitVisuals();
+
+    for (const track of this.getArmedTracks()) {
+      this.audio.noteOff(track.channel, note);
+    }
+
+    if (this.isRecording && this.isPlaying) {
+      const pending = this.pendingRecordedNotes.get(note);
+      if (pending) {
+        this.pendingRecordedNotes.delete(note);
+        this.commitRecordedNote(pending.note, pending.velocity, pending.startSec, this.playheadSec);
+      }
+    }
+  }
+
+  private commitRecordedNote(
+    note: number,
+    velocity: number,
+    rawStartSec: number,
+    rawEndSec: number
+  ): void {
+    const toRefScale = this.bpm / this.referenceBpm;
+    let startSec = rawStartSec;
+    let durationSec = Math.max(0.06, rawEndSec - rawStartSec);
+
+    if (this.quantize !== 'off') {
+      const denom = this.quantize === '1/4' ? 1 : this.quantize === '1/8' ? 2 : 4;
+      const stepSec = 60 / this.bpm / denom;
+      startSec = Math.round(rawStartSec / stepSec) * stepSec;
+      durationSec = Math.max(stepSec * 0.85, Math.round(durationSec / stepSec) * stepSec);
+    }
+
+    for (const track of this.getArmedTracks()) {
+      track.notes.push({
+        id: nextNoteId(),
+        note,
+        velocity,
+        startTime: startSec * toRefScale,
+        duration: durationSec * toRefScale,
+        channel: track.channel,
+      });
+      track.notes.sort((a, b) => a.startTime - b.startTime);
+    }
+    this.emit();
+  }
+
+  public play(): void {
+    this.audio.ensureContext();
+    if (this.isPlaying) return;
+
+    // Preload instruments for any non-empty tracks
+    for (const track of this.tracks) {
+      if (track.notes.length > 0 || track.armed) {
+        void this.audio.preloadInstrument(getInstrumentById(track.instrumentId));
+      }
+    }
+
+    this.isPlaying = true;
+    this.lastTickPerformanceMs = performance.now();
+    this.lastScheduledSongSec = Math.max(0, this.playheadSec - 0.005);
+    this.scheduledNoteIds.clear();
+    const beatSec = 60 / this.bpm;
+    this.nextMetroBeat = Math.ceil(this.playheadSec / beatSec);
+
+    if (this.schedulerTimer === null) {
+      this.schedulerTimer = window.setInterval(() => this.schedulerTick(), 25);
+    }
+    this.schedulerTick();
+    this.emit();
+  }
+
+  public pause(): void {
+    if (!this.isPlaying) return;
+    this.flushPendingRecordedNotes();
+    this.isPlaying = false;
+    this.isRecording = false;
+    this.stopSchedulerTimer();
+    this.clearVisualTimeouts();
+    this.activePlaybackNotes.clear();
+    this.audio.panic();
+    this.emitVisuals();
+    this.emit();
+  }
+
+  public stop(): void {
+    this.flushPendingRecordedNotes();
+    this.isPlaying = false;
+    this.isRecording = false;
+    this.playheadSec = 0;
+    this.lastScheduledSongSec = 0;
+    this.nextMetroBeat = 0;
+    this.scheduledNoteIds.clear();
+    this.stopSchedulerTimer();
+    this.clearVisualTimeouts();
+    this.activePlaybackNotes.clear();
+    this.audio.panic();
+    this.emitVisuals();
+    this.emit();
+  }
+
+  public toggleRecord(): void {
+    if (this.isRecording) {
+      this.flushPendingRecordedNotes();
+      this.isRecording = false;
+      this.emit();
+      return;
+    }
+    this.isRecording = true;
+    if (!this.isPlaying) {
+      this.play();
+    } else {
+      this.emit();
+    }
+  }
+
+  public seek(targetSec: number): void {
+    const maxDur = Math.max(0, this.getTotalDurationSec());
+    const clamped = Math.max(0, Math.min(maxDur, targetSec));
+    const wasPlaying = this.isPlaying;
+    if (wasPlaying) {
+      this.audio.panic();
+      this.clearVisualTimeouts();
+      this.activePlaybackNotes.clear();
+      this.emitVisuals();
+    }
+    this.playheadSec = clamped;
+    this.lastScheduledSongSec = Math.max(0, clamped - 0.005);
+    this.scheduledNoteIds.clear();
+    const beatSec = 60 / this.bpm;
+    this.nextMetroBeat = Math.ceil(clamped / beatSec);
+    this.lastTickPerformanceMs = performance.now();
+    this.emit();
+  }
+
+  private flushPendingRecordedNotes(): void {
+    for (const [, pending] of this.pendingRecordedNotes) {
+      this.commitRecordedNote(pending.note, pending.velocity, pending.startSec, this.playheadSec);
+    }
+    this.pendingRecordedNotes.clear();
+  }
+
+  private stopSchedulerTimer(): void {
+    if (this.schedulerTimer !== null) {
+      window.clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+  }
+
+  private clearVisualTimeouts(): void {
+    for (const id of this.activeVisualTimeouts) {
+      window.clearTimeout(id);
+    }
+    this.activeVisualTimeouts = [];
+  }
+
+  private schedulerTick(): void {
+    if (!this.isPlaying) return;
+
+    const nowPerf = performance.now();
+    const deltaSec = Math.min(0.1, (nowPerf - this.lastTickPerformanceMs) / 1000);
+    this.lastTickPerformanceMs = nowPerf;
+    this.playheadSec += deltaSec;
+
+    const ctx = this.audio.ensureContext();
+    const ctxNow = ctx.currentTime;
+    const lookaheadSec = 0.12;
+    const windowStart = this.lastScheduledSongSec;
+    const windowEnd = this.playheadSec + lookaheadSec;
+    const scale = this.referenceBpm / this.bpm;
+
+    // Schedule metronome clicks
+    if (this.metronomeEnabled) {
+      const beatSec = 60 / this.bpm;
+      while (this.nextMetroBeat * beatSec <= windowEnd) {
+        const beatTime = this.nextMetroBeat * beatSec;
+        if (beatTime >= windowStart - 0.01) {
+          const offsetFromNow = Math.max(0, beatTime - this.playheadSec);
+          this.audio.playMetronomeClick(this.nextMetroBeat % 4 === 0, ctxNow + offsetFromNow);
+        }
+        this.nextMetroBeat++;
+      }
+    }
+
+    // Schedule notes across all 16 tracks
+    const anySolo = this.tracks.some((t) => t.solo);
+    for (const track of this.tracks) {
+      if (track.notes.length === 0) continue;
+      const inst = getInstrumentById(track.instrumentId);
+      const audible = !track.muted && (!anySolo || track.solo);
+
+      for (const note of track.notes) {
+        if (this.scheduledNoteIds.has(note.id)) continue;
+        const noteStart = note.startTime * scale;
+        if (noteStart > windowEnd) break;
+
+        if (noteStart >= windowStart - 0.02) {
+          this.scheduledNoteIds.add(note.id);
+          if (!audible) continue;
+
+          const noteDur = Math.max(0.04, note.duration * scale);
+          const delaySec = Math.max(0, noteStart - this.playheadSec);
+          const audioStart = ctxNow + delaySec;
+
+          this.audio.noteOn(track.channel, note.note, note.velocity, inst, audioStart);
+          this.audio.noteOff(track.channel, note.note, audioStart + noteDur);
+
+          const onTimer = window.setTimeout(() => {
+            if (!this.isPlaying) return;
+            this.activePlaybackNotes.set(
+              note.note,
+              (this.activePlaybackNotes.get(note.note) ?? 0) + 1
+            );
+            this.emitVisuals();
+          }, delaySec * 1000);
+
+          const offTimer = window.setTimeout(() => {
+            const c = (this.activePlaybackNotes.get(note.note) ?? 1) - 1;
+            if (c <= 0) this.activePlaybackNotes.delete(note.note);
+            else this.activePlaybackNotes.set(note.note, c);
+            this.emitVisuals();
+          }, (delaySec + noteDur) * 1000);
+
+          this.activeVisualTimeouts.push(onTimer, offTimer);
+        }
+      }
+    }
+
+    this.lastScheduledSongSec = windowEnd;
+
+    const totalDur = this.getTotalDurationSec();
+    if (!this.isRecording && totalDur > 0 && this.playheadSec >= totalDur + 0.15) {
+      if (this.loopEnabled) {
+        this.seek(0);
+      } else {
+        this.stop();
+        return;
+      }
+    }
+
+    this.emit();
+  }
+
+  public async importMidiFile(file: File): Promise<{ trackCount: number; noteCount: number; name: string }> {
+    const buffer = await file.arrayBuffer();
+    const midi = new Midi(buffer);
+
+    this.stop();
+    this.clearAllTracks();
+
+    const importedTempo = midi.header.tempos[0]?.bpm;
+    if (importedTempo && importedTempo >= 40 && importedTempo <= 240) {
+      this.bpm = Math.round(importedTempo);
+      this.referenceBpm = this.bpm;
+    } else {
+      this.referenceBpm = this.bpm;
+    }
+
+    let usedChannels = 0;
+    let totalNotes = 0;
+
+    // Assign each MIDI track onto the 16 channel tracks cleanly
+    for (const midiTrack of midi.tracks) {
+      if (midiTrack.notes.length === 0) continue;
+
+      let ch = Math.max(0, Math.min(15, midiTrack.channel ?? 0));
+      const isPercussion = ch === 9 || midiTrack.instrument.percussion;
+      if (isPercussion) {
+        ch = 9;
+      } else if (this.tracks[ch].notes.length > 0) {
+        // Find next available non-drum channel so overlapping tracks don't collide
+        const free = this.tracks.find((t) => t.channel !== 9 && t.notes.length === 0);
+        if (free) ch = free.channel;
+      }
+
+      const target = this.tracks[ch];
+      const preset = findInstrumentByProgram(midiTrack.instrument.number ?? 0, isPercussion);
+      target.instrumentId = preset.id;
+      if (midiTrack.name && midiTrack.name.trim()) {
+        target.name = midiTrack.name.trim().slice(0, 28);
+      } else if (target.notes.length === 0) {
+        target.name = preset.name.slice(0, 24);
+      }
+
+      for (const n of midiTrack.notes) {
+        target.notes.push({
+          id: nextNoteId(),
+          note: n.midi,
+          velocity: Math.max(1, Math.min(127, Math.round(n.velocity * 127))),
+          startTime: n.time,
+          duration: Math.max(0.04, n.duration),
+          channel: ch,
+        });
+        totalNotes++;
+      }
+      target.notes.sort((a, b) => a.startTime - b.startTime);
+      void this.audio.preloadInstrument(preset);
+    }
+
+    usedChannels = this.tracks.filter((t) => t.notes.length > 0).length;
+    const firstActive = this.tracks.find((t) => t.notes.length > 0);
+    if (firstActive) {
+      this.setTrackArmed(firstActive.channel, true);
+    }
+
+    this.emit();
+    return { trackCount: usedChannels, noteCount: totalNotes, name: file.name };
+  }
+
+  public exportMidiBlob(): Blob {
+    const midi = new Midi();
+    midi.header.setTempo(this.bpm);
+    const scale = this.referenceBpm / this.bpm;
+
+    for (const track of this.tracks) {
+      if (track.notes.length === 0) continue;
+      const midiTrack = midi.addTrack();
+      midiTrack.name = track.name;
+      midiTrack.channel = track.channel;
+      const inst = getInstrumentById(track.instrumentId);
+      midiTrack.instrument.number = inst.program;
+
+      for (const n of track.notes) {
+        midiTrack.addNote({
+          midi: n.note,
+          time: n.startTime * scale,
+          duration: Math.max(0.05, n.duration * scale),
+          velocity: Math.max(0.01, Math.min(1, n.velocity / 127)),
+        });
+      }
+    }
+
+    const bytes = midi.toArray();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return new Blob([copy.buffer], { type: 'audio/midi' });
+  }
+
+  public loadDemoArrangement(): void {
+    this.stop();
+    this.clearAllTracks();
+    this.bpm = 116;
+    this.referenceBpm = 116;
+    const beat = 60 / this.bpm;
+
+    // Track 1: Rhodes Electric Piano chords (4 bars)
+    const chords = [
+      { bar: 0, notes: [60, 64, 67, 71] }, // Cmaj7
+      { bar: 1, notes: [57, 60, 64, 69] }, // Am7
+      { bar: 2, notes: [53, 57, 60, 64] }, // Fmaj7
+      { bar: 3, notes: [55, 59, 62, 67] }, // G6
+    ];
+    this.tracks[1].name = 'Rhodes Chords';
+    this.tracks[1].instrumentId = 'electric_piano_1';
+    this.tracks[1].volume = 0.78;
+    for (const c of chords) {
+      for (const n of c.notes) {
+        this.tracks[1].notes.push({
+          id: nextNoteId(),
+          note: n,
+          velocity: 84,
+          startTime: c.bar * 4 * beat,
+          duration: 3.6 * beat,
+          channel: 1,
+        });
+      }
+    }
+
+    // Track 2: Synth Bass groove
+    const bassRoot = [36, 33, 29, 31];
+    this.tracks[2].name = 'Analog Bass';
+    this.tracks[2].instrumentId = 'synth_bass_1';
+    this.tracks[2].volume = 0.85;
+    bassRoot.forEach((root, bar) => {
+      const pattern = [0, 0.75, 1.5, 2.0, 2.75, 3.5];
+      pattern.forEach((offset, idx) => {
+        this.tracks[2].notes.push({
+          id: nextNoteId(),
+          note: idx === 5 ? root + 12 : root,
+          velocity: idx % 2 === 0 ? 105 : 88,
+          startTime: (bar * 4 + offset) * beat,
+          duration: 0.42 * beat,
+          channel: 2,
+        });
+      });
+    });
+
+    // Track 0: Acoustic Piano lead motif
+    const melody: Array<[number, number, number]> = [
+      [0.5, 76, 0.7], [1.5, 74, 0.4], [2.0, 72, 1.2],
+      [4.5, 76, 0.7], [5.5, 79, 0.6], [6.5, 76, 1.0],
+      [8.5, 74, 0.7], [9.5, 72, 0.5], [10.0, 69, 1.4],
+      [12.5, 71, 0.6], [13.5, 74, 0.6], [14.5, 76, 1.2],
+    ];
+    this.tracks[0].name = 'Grand Piano Lead';
+    this.tracks[0].instrumentId = 'acoustic_grand_piano';
+    this.tracks[0].armed = true;
+    for (const [b, n, dur] of melody) {
+      this.tracks[0].notes.push({
+        id: nextNoteId(),
+        note: n,
+        velocity: 96,
+        startTime: b * beat,
+        duration: dur * beat,
+        channel: 0,
+      });
+    }
+
+    // Track 9: Drum Kit groove
+    this.tracks[9].name = 'Studio Drums';
+    this.tracks[9].instrumentId = 'standard_drum_kit';
+    this.tracks[9].volume = 0.88;
+    for (let b = 0; b < 16; b++) {
+      // Kick on 1 & 3 (+ syncopation)
+      if (b % 4 === 0 || b % 4 === 2) {
+        this.tracks[9].notes.push({
+          id: nextNoteId(),
+          note: 36,
+          velocity: 112,
+          startTime: b * beat,
+          duration: 0.25 * beat,
+          channel: 9,
+        });
+      }
+      // Snare on 2 & 4
+      if (b % 4 === 1 || b % 4 === 3) {
+        this.tracks[9].notes.push({
+          id: nextNoteId(),
+          note: 38,
+          velocity: 102,
+          startTime: b * beat,
+          duration: 0.2 * beat,
+          channel: 9,
+        });
+      }
+      // Eighth-note closed hi-hat
+      for (const sub of [0, 0.5]) {
+        this.tracks[9].notes.push({
+          id: nextNoteId(),
+          note: sub === 0.5 && b % 4 === 3 ? 46 : 42,
+          velocity: sub === 0 ? 86 : 64,
+          startTime: (b + sub) * beat,
+          duration: 0.15 * beat,
+          channel: 9,
+        });
+      }
+    }
+
+    for (const ch of [0, 1, 2, 9]) {
+      void this.audio.preloadInstrument(getInstrumentById(this.tracks[ch].instrumentId));
+    }
+
+    this.emit();
+  }
+}

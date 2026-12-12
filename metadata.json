@@ -1,0 +1,8 @@
+{
+  "name": "Cadence Studio",
+  "description": "Low-latency browser-based 16-track MIDI workstation, SoundFont synthesizer, and hardware MIDI sequencer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
