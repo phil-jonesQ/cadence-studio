@@ -28,12 +28,29 @@ export interface TrackState {
 
 export type QuantizeGrid = 'off' | '1/4' | '1/8' | '1/16' | '1/32';
 
+export interface SectionClipboardItem {
+  channel: number;
+  note: number;
+  velocity: number;
+  offsetBeats: number;
+  durationBeats: number;
+}
+
+export interface SectionClipboard {
+  spanBeats: number;
+  allTracks: boolean;
+  sourceChannel: number;
+  items: SectionClipboardItem[];
+}
+
 export interface TransportSnapshot {
+  projectName: string;
   isPlaying: boolean;
   isRecording: boolean;
   playheadSec: number;
   totalDurationSec: number;
   referenceDurationSec: number;
+  arrangementBars: number;
   bpm: number;
   metronomeEnabled: boolean;
   quantize: QuantizeGrid;
@@ -79,6 +96,7 @@ export function getInstrumentById(id: string): InstrumentPreset {
 export class SixteenTrackSequencer {
   private audio: LowLatencyAudioEngine;
   private tracks: TrackState[];
+  private projectName = 'Untitled Session';
   private bpm = 120;
   private referenceBpm = 120;
   private isPlaying = false;
@@ -100,6 +118,7 @@ export class SixteenTrackSequencer {
   private activeVisualTimeouts: number[] = [];
   private recordedInPass = false;
   private playRequestToken = 0;
+  private minArrangementBars = 8;
 
   private undoStack: Array<SequencerNote[][]> = [];
   private redoStack: Array<SequencerNote[][]> = [];
@@ -172,11 +191,13 @@ export class SixteenTrackSequencer {
     const currentBeat = Math.floor(totalBeats % 4) + 1;
 
     return {
+      projectName: this.projectName,
       isPlaying: this.isPlaying,
       isRecording: this.isRecording,
       playheadSec: this.playheadSec,
       totalDurationSec,
       referenceDurationSec,
+      arrangementBars: this.getArrangementBars(),
       bpm: this.bpm,
       metronomeEnabled: this.metronomeEnabled,
       quantize: this.quantize,
@@ -195,6 +216,19 @@ export class SixteenTrackSequencer {
       }
     }
     return maxEnd;
+  }
+
+  public getArrangementBars(): number {
+    const songBeats = this.refSecToBeats(this.getReferenceDurationSec());
+    const songBars = songBeats > 0.001 ? Math.ceil(songBeats / 4) : 0;
+    return Math.min(256, Math.max(this.minArrangementBars, songBars));
+  }
+
+  public addArrangementBars(bars = 4): number {
+    const next = Math.min(256, this.getArrangementBars() + Math.max(1, Math.round(bars)));
+    this.minArrangementBars = next;
+    this.emit();
+    return next;
   }
 
   public getTotalDurationSec(): number {
@@ -462,6 +496,156 @@ export class SixteenTrackSequencer {
     this.emit();
   }
 
+  public copySection(
+    startBeats: number,
+    endBeats: number,
+    channels: number[] | null
+  ): SectionClipboard {
+    const s = Math.max(0, Math.min(startBeats, endBeats));
+    const e = Math.max(s + 0.25, Math.max(startBeats, endBeats));
+    const items: SectionClipboardItem[] = [];
+    const targetTracks =
+      channels === null
+        ? this.tracks
+        : channels.map((ch) => this.tracks[ch]).filter((t): t is TrackState => Boolean(t));
+    const selectedChannels = targetTracks.map((t) => t.channel);
+
+    for (const track of targetTracks) {
+      for (const n of track.notes) {
+        const noteStartBeats = this.refSecToBeats(n.startTime);
+        if (noteStartBeats >= s - 0.001 && noteStartBeats < e - 0.001) {
+          items.push({
+            channel: track.channel,
+            note: n.note,
+            velocity: n.velocity,
+            offsetBeats: Math.max(0, noteStartBeats - s),
+            durationBeats: Math.max(0.05, this.refSecToBeats(n.duration)),
+          });
+        }
+      }
+    }
+
+    return {
+      spanBeats: e - s,
+      allTracks: channels === null || selectedChannels.length > 1,
+      sourceChannel: selectedChannels[0] ?? 0,
+      items,
+    };
+  }
+
+  public pasteSection(
+    clipboard: SectionClipboard,
+    targetStartBeats: number,
+    targetChannel?: number
+  ): number {
+    if (!clipboard || clipboard.items.length === 0) return 0;
+    const baseBeats = Math.max(0, targetStartBeats);
+    this.pushUndoSnapshot();
+
+    const grouped = new Map<number, SequencerNote[]>();
+    let pastedCount = 0;
+
+    for (const item of clipboard.items) {
+      const destChannel = clipboard.allTracks
+        ? item.channel
+        : targetChannel ?? clipboard.sourceChannel;
+      const track = this.tracks[destChannel];
+      if (!track) continue;
+
+      let list = grouped.get(destChannel);
+      if (!list) {
+        list = [...track.notes];
+        grouped.set(destChannel, list);
+      }
+      list.push({
+        id: nextNoteId(),
+        note: item.note,
+        velocity: item.velocity,
+        startTime: this.beatsToRefSec(baseBeats + item.offsetBeats),
+        duration: Math.max(0.03, this.beatsToRefSec(item.durationBeats)),
+        channel: destChannel,
+      });
+      pastedCount++;
+    }
+
+    for (const [ch, list] of grouped) {
+      list.sort((a, b) => a.startTime - b.startTime);
+      this.tracks[ch].notes = list;
+    }
+
+    const neededBars = Math.ceil((baseBeats + clipboard.spanBeats) / 4);
+    if (neededBars > this.minArrangementBars) {
+      this.minArrangementBars = Math.min(256, neededBars);
+    }
+
+    if (this.isPlaying) {
+      this.scheduledNoteIds.clear();
+    }
+    this.emit();
+    return pastedCount;
+  }
+
+  public duplicateSection(
+    startBeats: number,
+    endBeats: number,
+    channels: number[] | null
+  ): { copied: number; pasted: number; nextStartBeats: number; nextEndBeats: number } {
+    const s = Math.max(0, Math.min(startBeats, endBeats));
+    const e = Math.max(s + 0.25, Math.max(startBeats, endBeats));
+    const clip = this.copySection(s, e, channels);
+    if (clip.items.length === 0) {
+      return { copied: 0, pasted: 0, nextStartBeats: s, nextEndBeats: e };
+    }
+    const singleCh = channels && channels.length === 1 ? channels[0] : undefined;
+    const pasted = this.pasteSection(clip, e, singleCh);
+    return {
+      copied: clip.items.length,
+      pasted,
+      nextStartBeats: e,
+      nextEndBeats: e + clip.spanBeats,
+    };
+  }
+
+  public clearSection(
+    startBeats: number,
+    endBeats: number,
+    channels: number[] | null
+  ): number {
+    const s = Math.max(0, Math.min(startBeats, endBeats));
+    const e = Math.max(s + 0.25, Math.max(startBeats, endBeats));
+    const targetTracks =
+      channels === null
+        ? this.tracks
+        : channels.map((ch) => this.tracks[ch]).filter((t): t is TrackState => Boolean(t));
+
+    let removed = 0;
+    const pendingChanges: Array<{ ch: number; nextNotes: SequencerNote[] }> = [];
+
+    for (const track of targetTracks) {
+      if (track.notes.length === 0) continue;
+      const filtered = track.notes.filter((n) => {
+        const startB = this.refSecToBeats(n.startTime);
+        const inside = startB >= s - 0.001 && startB < e - 0.001;
+        if (inside) removed++;
+        return !inside;
+      });
+      if (filtered.length !== track.notes.length) {
+        pendingChanges.push({ ch: track.channel, nextNotes: filtered });
+      }
+    }
+
+    if (removed === 0) return 0;
+    this.pushUndoSnapshot();
+    for (const change of pendingChanges) {
+      this.tracks[change.ch].notes = change.nextNotes;
+    }
+    if (this.isPlaying) {
+      this.scheduledNoteIds.clear();
+    }
+    this.emit();
+    return removed;
+  }
+
   public setBpm(nextBpm: number): void {
     const clamped = Math.max(40, Math.min(240, Math.round(nextBpm)));
     if (clamped === this.bpm) return;
@@ -486,6 +670,14 @@ export class SixteenTrackSequencer {
 
   public setQuantize(quantize: QuantizeGrid): void {
     this.quantize = quantize;
+    this.emit();
+  }
+
+  public setProjectName(name: string): void {
+    const trimmed = name.trim().slice(0, 64);
+    const nextName = trimmed || 'Untitled Session';
+    if (this.projectName === nextName) return;
+    this.projectName = nextName;
     this.emit();
   }
 
@@ -577,6 +769,8 @@ export class SixteenTrackSequencer {
       track.notes = [];
       track.name = track.channel === 9 ? 'Drums' : `Track ${track.channel + 1}`;
     }
+    this.projectName = 'Untitled Session';
+    this.minArrangementBars = 8;
     this.emit();
   }
 
@@ -776,8 +970,9 @@ export class SixteenTrackSequencer {
 
   public seek(targetSec: number): void {
     const maxSong = Math.max(0, this.getTotalDurationSec());
-    const maxEditable = Math.max(maxSong, (60 / this.bpm) * 256);
-    const upperBound = this.isPlaying ? maxSong : maxEditable;
+    const arrangementSec = (60 / this.bpm) * (this.getArrangementBars() * 4);
+    const maxEditable = Math.max(maxSong, arrangementSec, (60 / this.bpm) * 256);
+    const upperBound = this.isPlaying ? Math.max(maxSong, arrangementSec) : maxEditable;
     const clamped = Math.max(0, Math.min(upperBound, targetSec));
     const wasPlaying = this.isPlaying;
     if (wasPlaying) {
@@ -912,6 +1107,10 @@ export class SixteenTrackSequencer {
     this.stop();
     this.clearAllTracks();
 
+    const baseFileName = file.name.replace(/\.(mid|midi)$/i, '').trim();
+    const headerTitle = midi.header.name?.trim();
+    this.projectName = (headerTitle || baseFileName || 'Imported Session').slice(0, 64);
+
     const importedTempo = midi.header.tempos[0]?.bpm;
     if (importedTempo && importedTempo >= 40 && importedTempo <= 240) {
       this.bpm = Math.round(importedTempo);
@@ -971,8 +1170,10 @@ export class SixteenTrackSequencer {
     return { trackCount: usedChannels, noteCount: totalNotes, name: file.name };
   }
 
-  public exportMidiBlob(): Blob {
+  public exportMidiBlob(titleOverride?: string): Blob {
     const midi = new Midi();
+    const exportTitle = (titleOverride?.trim() || this.projectName).slice(0, 64);
+    midi.header.name = exportTitle;
     midi.header.setTempo(this.bpm);
     const scale = this.referenceBpm / this.bpm;
 
@@ -1003,6 +1204,7 @@ export class SixteenTrackSequencer {
   public loadDemoArrangement(): void {
     this.stop();
     this.clearAllTracks();
+    this.projectName = 'Cadence Demo Groove';
     this.bpm = 116;
     this.referenceBpm = 116;
     const beat = 60 / this.bpm;

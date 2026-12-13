@@ -6,6 +6,7 @@ import {
   Grid3X3,
   MousePointer,
   Pencil,
+  Plus,
   Redo2,
   Scissors,
   Trash2,
@@ -33,6 +34,8 @@ interface PianoRollEditorProps {
   onChangeChannel: (channel: number) => void;
   playheadBeats: number;
   bpm: number;
+  arrangementBars: number;
+  onAddBars: () => void;
   quantizeGrid: QuantizeGrid;
   onChangeQuantize: (grid: QuantizeGrid) => void;
   onClose: () => void;
@@ -64,6 +67,8 @@ export default function PianoRollEditor({
   editingChannel,
   onChangeChannel,
   playheadBeats,
+  arrangementBars,
+  onAddBars,
   quantizeGrid,
   onChangeQuantize,
   onClose,
@@ -127,7 +132,7 @@ export default function PianoRollEditor({
   }, [editingChannel, track.channel]);
 
   const totalBeats = useMemo(() => {
-    let maxBeat = 16; // minimum 4 bars
+    let maxBeat = Math.max(16, arrangementBars * 4);
     for (const n of track.notes) {
       const endBeat = sequencer.refSecToBeats(n.startTime + n.duration);
       if (endBeat + 4 > maxBeat) maxBeat = Math.ceil((endBeat + 4) / 4) * 4;
@@ -135,8 +140,8 @@ export default function PianoRollEditor({
     if (playheadBeats + 4 > maxBeat) {
       maxBeat = Math.ceil((playheadBeats + 4) / 4) * 4;
     }
-    return Math.min(256, maxBeat);
-  }, [track.notes, playheadBeats, sequencer]);
+    return Math.min(1024, maxBeat);
+  }, [track.notes, playheadBeats, arrangementBars, sequencer]);
 
   const contentWidth = Math.max(640, Math.round(totalBeats * pxPerBeat));
 
@@ -722,6 +727,24 @@ export default function PianoRollEditor({
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* Add New Empty Bars / Section Space */}
+          <button
+            type="button"
+            onClick={() => {
+              onAddBars();
+              window.requestAnimationFrame(() => {
+                if (hScrollRef.current) {
+                  hScrollRef.current.scrollLeft = hScrollRef.current.scrollWidth;
+                }
+              });
+            }}
+            title="Append 4 empty bars to the end of the timeline"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-amber-300 font-medium cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3 h-3" />
+            4 Bars
+          </button>
         </div>
 
         {/* Clipboard, Quantize, Trim & Amplitude Controls */}
@@ -980,6 +1003,24 @@ export default function PianoRollEditor({
               style={{ left: playheadBeats * pxPerBeat - 4 }}
               className="absolute bottom-0 w-0 h-0 border-l-4 border-r-4 border-t-6 border-l-transparent border-r-transparent border-t-amber-400 pointer-events-none"
             />
+
+            {/* End-of-timeline quick extend button */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => {
+                onAddBars();
+                window.requestAnimationFrame(() => {
+                  if (hScrollRef.current) {
+                    hScrollRef.current.scrollLeft = hScrollRef.current.scrollWidth;
+                  }
+                });
+              }}
+              title="Append 4 bars to add a new section"
+              className="absolute right-1 top-0.5 bottom-0.5 px-1.5 rounded bg-[#1b2029]/90 hover:bg-[#242b36] border border-white/10 text-[10px] font-medium text-amber-300 inline-flex items-center gap-0.5 cursor-pointer"
+            >
+              <Plus className="w-2.5 h-2.5" />4 Bars
+            </button>
           </div>
 
           {/* Vertically Scrollable Note Grid */}

@@ -3,17 +3,25 @@ import {
   ChevronLeft,
   ChevronRight,
   Circle,
+  Clipboard,
+  Copy,
+  CopyPlus,
   Download,
   FileAudio,
   FolderOpen,
   Pause,
   Play,
+  Plus,
   Repeat,
   Square,
   Trash2,
+  Undo2,
   Upload,
   Volume2,
   VolumeX,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   GM_INSTRUMENTS,
@@ -24,6 +32,7 @@ import {
 import { MidiDeviceInfo, MidiInputManager, QWERTY_KEY_MAP } from './midi';
 import {
   QuantizeGrid,
+  SectionClipboard,
   SixteenTrackSequencer,
   TrackState,
   TransportSnapshot,
@@ -33,6 +42,11 @@ import PianoRollEditor from './PianoRollEditor';
 import { version as appVersion } from '../package.json';
 
 type WorkspaceView = 'rack' | 'split' | 'editor';
+interface RackSelection {
+  startBeats: number;
+  endBeats: number;
+  channels: number[];
+}
 
 const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11]);
 
@@ -70,44 +84,41 @@ function formatTime(sec: number): string {
 
 interface TrackTimelineCanvasProps {
   notes: TrackState['notes'];
-  totalRefDurationSec: number;
-  playheadRatio: number;
-  hasSongDuration: boolean;
+  refSecToBeats: (sec: number) => number;
+  pxPerBeat: number;
+  contentWidth: number;
+  viewportWidth: number;
+  scrollLeft: number;
+  playheadBeats: number;
+  songEndBeats: number;
   audible: boolean;
-  onSeekRatio: (ratio: number) => void;
+  sectionRange: { startBeats: number; endBeats: number } | null;
+  highlightSection: boolean;
 }
 
 function TrackTimelineCanvas({
   notes,
-  totalRefDurationSec,
-  playheadRatio,
-  hasSongDuration,
+  refSecToBeats,
+  pxPerBeat,
+  contentWidth,
+  viewportWidth,
+  scrollLeft,
+  playheadBeats,
+  songEndBeats,
   audible,
-  onSeekRatio,
+  sectionRange,
+  highlightSection,
 }: TrackTimelineCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [size, setSize] = useState<{ width: number; height: number }>({ width: 240, height: 20 });
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.max(40, Math.floor(entry.contentRect.width));
-        const h = Math.max(16, Math.floor(entry.contentRect.height));
-        setSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
-      }
-    });
-    observer.observe(canvas);
-    return () => observer.disconnect();
-  }, []);
+  const viewW = Math.max(40, Math.floor(viewportWidth));
+  const rowH = 24;
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const targetW = Math.floor(size.width * dpr);
-    const targetH = Math.floor(size.height * dpr);
+    const targetW = Math.floor(viewW * dpr);
+    const targetH = Math.floor(rowH * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -117,39 +128,93 @@ function TrackTimelineCanvas({
     if (!ctx) return;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size.width, size.height);
+    ctx.clearRect(0, 0, viewW, rowH);
 
-    const safeTotal = Math.max(4, totalRefDurationSec);
+    // Shade empty extended bars beyond current song end
+    if (songEndBeats > 0) {
+      const songEndX = songEndBeats * pxPerBeat - scrollLeft;
+      if (songEndX < viewW) {
+        const startX = Math.max(0, songEndX);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.02)';
+        ctx.fillRect(startX, 0, viewW - startX, rowH);
+      }
+    }
+
+    // Selected section band
+    if (sectionRange && highlightSection) {
+      const sx1 = sectionRange.startBeats * pxPerBeat - scrollLeft;
+      const sx2 = sectionRange.endBeats * pxPerBeat - scrollLeft;
+      if (sx2 > 0 && sx1 < viewW) {
+        const left = Math.max(0, sx1);
+        const right = Math.min(viewW, sx2);
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
+        ctx.fillRect(left, 0, right - left, rowH);
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.75)';
+        if (sx1 >= 0 && sx1 <= viewW) ctx.fillRect(sx1, 0, 1, rowH);
+        if (sx2 >= 0 && sx2 <= viewW) ctx.fillRect(sx2 - 1, 0, 1, rowH);
+      }
+    }
+
+    // Beat & bar grid lines
+    const firstBeat = Math.max(0, Math.floor(scrollLeft / pxPerBeat));
+    const lastBeat = Math.ceil((scrollLeft + viewW) / pxPerBeat);
+    for (let b = firstBeat; b <= lastBeat; b++) {
+      const isBar = b % 4 === 0;
+      if (!isBar && pxPerBeat < 24) continue;
+      const gx = b * pxPerBeat - scrollLeft;
+      if (gx < 0 || gx > viewW) continue;
+      ctx.fillStyle = isBar ? 'rgba(255, 255, 255, 0.09)' : 'rgba(255, 255, 255, 0.03)';
+      ctx.fillRect(gx, 0, 1, rowH);
+    }
+
+    // MIDI notes within visible window
     if (notes.length > 0) {
-      ctx.fillStyle = audible ? 'rgba(245, 158, 11, 0.85)' : 'rgba(148, 163, 184, 0.35)';
+      const visStartBeat = scrollLeft / pxPerBeat;
+      const visEndBeat = (scrollLeft + viewW) / pxPerBeat;
+      ctx.fillStyle = audible ? 'rgba(245, 158, 11, 0.88)' : 'rgba(148, 163, 184, 0.35)';
       for (let i = 0; i < notes.length; i++) {
         const n = notes[i];
-        const x = (n.startTime / safeTotal) * size.width;
-        const w = Math.max(1.5, (n.duration / safeTotal) * size.width);
-        const normPitch = Math.max(0.06, Math.min(0.84, (96 - n.note) / 60));
-        const y = normPitch * (size.height - 3);
+        const sb = refSecToBeats(n.startTime);
+        const db = refSecToBeats(n.duration);
+        if (sb + db < visStartBeat || sb > visEndBeat) continue;
+        const x = sb * pxPerBeat - scrollLeft;
+        const w = Math.max(2, db * pxPerBeat);
+        const normPitch = Math.max(0.08, Math.min(0.84, (96 - n.note) / 60));
+        const y = normPitch * (rowH - 4) + 1;
         ctx.fillRect(x, y, w, 2.5);
       }
     }
 
-    if (hasSongDuration) {
-      const px = Math.max(0, Math.min(size.width - 1.5, playheadRatio * size.width));
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
-      ctx.fillRect(px, 0, 1.5, size.height);
+    // Playhead vertical line
+    const px = playheadBeats * pxPerBeat - scrollLeft;
+    if (px >= -1 && px <= viewW + 1) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.84)';
+      ctx.fillRect(px, 0, 1.5, rowH);
     }
-  }, [notes, totalRefDurationSec, playheadRatio, hasSongDuration, audible, size]);
+  }, [
+    notes,
+    refSecToBeats,
+    pxPerBeat,
+    viewW,
+    scrollLeft,
+    playheadBeats,
+    songEndBeats,
+    audible,
+    sectionRange,
+    highlightSection,
+  ]);
 
   return (
-    <canvas
-      ref={canvasRef}
-      onClick={(e) => {
-        if (!hasSongDuration) return;
-        const rect = e.currentTarget.getBoundingClientRect();
-        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        onSeekRatio(ratio);
-      }}
-      className="w-full h-5 block bg-[#0a0c0f] border border-white/[0.06] rounded-xs cursor-pointer"
-    />
+    <div
+      style={{ width: contentWidth, height: rowH }}
+      className="relative bg-[#0a0c0f] border-y border-white/[0.04] rounded-xs overflow-hidden"
+    >
+      <canvas
+        ref={canvasRef}
+        style={{ left: scrollLeft, width: viewW, height: rowH }}
+        className="absolute top-0 pointer-events-none block"
+      />
+    </div>
   );
 }
 
@@ -202,12 +267,63 @@ function TrackNameInput({ channel, value, onCommit }: TrackNameInputProps) {
   );
 }
 
+interface ProjectNameInputProps {
+  value: string;
+  onCommit: (nextName: string) => void;
+}
+
+function ProjectNameInput({ value, onCommit }: ProjectNameInputProps) {
+  const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(value);
+    }
+  }, [value, focused]);
+
+  return (
+    <input
+      type="text"
+      aria-label="Project Title"
+      title={`${value} (click to rename project)`}
+      maxLength={64}
+      value={focused ? draft : value}
+      onFocus={(e) => {
+        setDraft(value);
+        setFocused(true);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        onCommit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setDraft(value);
+          setFocused(false);
+          e.currentTarget.blur();
+        }
+      }}
+      className="min-w-0 w-36 sm:w-44 bg-transparent hover:bg-white/[0.04] focus:bg-[#0a0c0f] border border-transparent hover:border-white/10 focus:border-amber-500/70 rounded px-1.5 py-0.5 text-xs font-medium text-slate-300 focus:text-white focus:outline-none truncate select-text cursor-text transition-colors"
+    />
+  );
+}
+
 export default function App() {
   const audioRef = useRef<LowLatencyAudioEngine | null>(null);
   const sequencerRef = useRef<SixteenTrackSequencer | null>(null);
   const midiRef = useRef<MidiInputManager | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const exportInputRef = useRef<HTMLInputElement | null>(null);
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rackTimelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const rackRulerViewportRef = useRef<HTMLDivElement | null>(null);
   const pointerPressedNoteRef = useRef<number | null>(null);
   const isPointerDownRef = useRef(false);
 
@@ -232,9 +348,25 @@ export default function App() {
   const [activeVoiceCount, setActiveVoiceCount] = useState<number>(0);
   const [sfTick, setSfTick] = useState<number>(0);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
+  const [exportNameDraft, setExportNameDraft] = useState<string>('');
   const [noticeText, setNoticeText] = useState<string | null>(null);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('rack');
   const [editingChannel, setEditingChannel] = useState<number>(0);
+
+  // Rack arrangement timeline state
+  const [rackViewportWidth, setRackViewportWidth] = useState<number>(460);
+  const [rackScrollLeft, setRackScrollLeft] = useState<number>(0);
+  const [rackZoomFit, setRackZoomFit] = useState<boolean>(true);
+  const [rackCustomPxPerBeat, setRackCustomPxPerBeat] = useState<number>(28);
+  const [rackSelection, setRackSelection] = useState<RackSelection | null>(null);
+  const [rackMarquee, setRackMarquee] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [sectionClipboard, setSectionClipboard] = useState<SectionClipboard | null>(null);
 
   const showNotice = useCallback((msg: string) => {
     setNoticeText(msg);
@@ -426,16 +558,60 @@ export default function App() {
       showNotice('Record notes or load a MIDI sequence before exporting.');
       return;
     }
-    const blob = sequencer.exportMidiBlob();
+    setExportNameDraft(transport.projectName || 'Untitled Session');
+    setIsExportModalOpen(true);
+  };
+
+  useEffect(() => {
+    if (!isExportModalOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      exportInputRef.current?.focus();
+      exportInputRef.current?.select();
+    });
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsExportModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [isExportModalOpen]);
+
+  const sanitizeMidiFileStem = (raw: string): string => {
+    const withoutExt = raw.trim().replace(/\.(mid|midi)$/i, '').trim();
+    const cleaned = withoutExt
+      .replace(/[<>:"/\\|?*\u0000-\u001F]/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/^\.+|\.+$/g, '')
+      .trim();
+    return cleaned || `cadence-session-${transport.bpm}bpm`;
+  };
+
+  const confirmExportMidi = (rawName: string) => {
+    const totalNotes = tracks.reduce((acc, t) => acc + t.notes.length, 0);
+    if (totalNotes === 0) {
+      setIsExportModalOpen(false);
+      showNotice('Record notes or load a MIDI sequence before exporting.');
+      return;
+    }
+    const cleanStem = sanitizeMidiFileStem(rawName);
+    const displayTitle = rawName.trim().replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
+    sequencer.setProjectName(displayTitle);
+    const blob = sequencer.exportMidiBlob(displayTitle);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cadence-session-${transport.bpm}bpm.mid`;
+    a.download = `${cleanStem}.mid`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    showNotice(`Exported ${totalNotes} notes at ${transport.bpm} BPM.`);
+    setIsExportModalOpen(false);
+    showNotice(`Exported "${cleanStem}.mid" (${totalNotes} notes at ${transport.bpm} BPM).`);
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
@@ -444,6 +620,305 @@ export default function App() {
     const file = e.dataTransfer.files?.[0];
     if (file) void handleImportFile(file);
   };
+
+  // Track Rack Timeline viewport width for crisp Fit & zoom rendering
+  useEffect(() => {
+    const el = rackTimelineScrollRef.current;
+    if (!el || workspaceView === 'editor') return;
+    const measure = () => {
+      const w = Math.max(180, Math.floor(el.clientWidth));
+      setRackViewportWidth((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [workspaceView]);
+
+  const arrangementBeats = Math.max(16, transport.arrangementBars * 4);
+  const songEndBeats = sequencer.refSecToBeats(transport.referenceDurationSec);
+  const playheadBeats = (transport.playheadSec * transport.bpm) / 60;
+
+  const rackPxPerBeat = useMemo(() => {
+    if (rackZoomFit) {
+      return Math.max(8, rackViewportWidth / arrangementBeats);
+    }
+    return rackCustomPxPerBeat;
+  }, [rackZoomFit, rackViewportWidth, arrangementBeats, rackCustomPxPerBeat]);
+
+  const rackContentWidth = Math.max(
+    rackViewportWidth,
+    Math.round(arrangementBeats * rackPxPerBeat)
+  );
+
+  const rackBars = useMemo(() => {
+    const count = Math.ceil(arrangementBeats / 4);
+    return Array.from({ length: count }, (_, i) => i);
+  }, [arrangementBeats]);
+
+  const formatSelectionLabel = useCallback((sel: RackSelection) => {
+    const startBar = Math.floor(sel.startBeats / 4) + 1;
+    const endBar = Math.max(startBar, Math.ceil(sel.endBeats / 4));
+    const barText = startBar === endBar ? `Bar ${startBar}` : `Bars ${startBar}–${endBar}`;
+    const sorted = [...sel.channels].sort((a, b) => a - b);
+    let chText = 'All Tracks';
+    if (sorted.length === 1) {
+      chText = tracks[sorted[0]]?.name ?? `Track ${sorted[0] + 1}`;
+    } else if (sorted.length < tracks.length) {
+      const first = sorted[0] + 1;
+      const last = sorted[sorted.length - 1] + 1;
+      chText = `Ch ${first}–${last}`;
+    }
+    return `${barText} · ${chText}`;
+  }, [tracks]);
+
+  const handleRackCopySection = useCallback(() => {
+    if (!rackSelection) {
+      showNotice('Drag over tracks (or the Bar Ruler) to select a section first.');
+      return;
+    }
+    const clip = sequencer.copySection(
+      rackSelection.startBeats,
+      rackSelection.endBeats,
+      rackSelection.channels
+    );
+    if (clip.items.length === 0) {
+      showNotice(`No notes found in ${formatSelectionLabel(rackSelection)}.`);
+      return;
+    }
+    setSectionClipboard(clip);
+    showNotice(
+      `Copied ${formatSelectionLabel(rackSelection)} (${clip.items.length} notes). Click timeline to set position & press Paste.`
+    );
+  }, [rackSelection, sequencer, formatSelectionLabel, showNotice]);
+
+  const handleRackPasteSection = useCallback(() => {
+    if (!sectionClipboard || sectionClipboard.items.length === 0) {
+      showNotice('Nothing copied yet. Drag to select a section and press Copy first.');
+      return;
+    }
+    const targetBeat = Math.max(0, Math.round(playheadBeats));
+    const targetCh = sectionClipboard.allTracks
+      ? undefined
+      : sectionClipboard.sourceChannel;
+    const count = sequencer.pasteSection(sectionClipboard, targetBeat, targetCh);
+    const nextBeat = targetBeat + sectionClipboard.spanBeats;
+    const pastedChannels = Array.from(
+      new Set(
+        sectionClipboard.allTracks
+          ? sectionClipboard.items.map((i) => i.channel)
+          : [targetCh ?? sectionClipboard.sourceChannel]
+      )
+    );
+    sequencer.seekBeats(nextBeat);
+    setRackSelection({
+      startBeats: targetBeat,
+      endBeats: nextBeat,
+      channels: pastedChannels,
+    });
+    const targetBar = Math.floor(targetBeat / 4) + 1;
+    const nextBar = Math.floor(nextBeat / 4) + 1;
+    showNotice(
+      `Pasted ${count} notes at Bar ${targetBar}. Playhead moved to Bar ${nextBar}.`
+    );
+  }, [sectionClipboard, playheadBeats, sequencer, showNotice]);
+
+  const handleRackDuplicateSection = useCallback(() => {
+    if (!rackSelection) {
+      showNotice('Drag over tracks (or the Bar Ruler) to select a section first.');
+      return;
+    }
+    const res = sequencer.duplicateSection(
+      rackSelection.startBeats,
+      rackSelection.endBeats,
+      rackSelection.channels
+    );
+    if (res.pasted === 0) {
+      showNotice(`No notes in ${formatSelectionLabel(rackSelection)} to duplicate.`);
+      return;
+    }
+    const nextSel: RackSelection = {
+      startBeats: res.nextStartBeats,
+      endBeats: res.nextEndBeats,
+      channels: rackSelection.channels,
+    };
+    setRackSelection(nextSel);
+    sequencer.seekBeats(res.nextEndBeats);
+    showNotice(
+      `Duplicated into ${formatSelectionLabel(nextSel)} (${res.pasted} notes).`
+    );
+  }, [rackSelection, sequencer, formatSelectionLabel, showNotice]);
+
+  const handleRackClearSection = useCallback(() => {
+    if (!rackSelection) {
+      showNotice('Select a section first to clear.');
+      return;
+    }
+    const removed = sequencer.clearSection(
+      rackSelection.startBeats,
+      rackSelection.endBeats,
+      rackSelection.channels
+    );
+    if (removed > 0) {
+      showNotice(`Cleared ${removed} notes from ${formatSelectionLabel(rackSelection)}.`);
+    } else {
+      showNotice(`No notes to clear in ${formatSelectionLabel(rackSelection)}.`);
+    }
+  }, [rackSelection, sequencer, formatSelectionLabel, showNotice]);
+
+  const handleAddFourBars = useCallback(() => {
+    const nextBars = sequencer.addArrangementBars(4);
+    showNotice(`Added 4 empty bars (song length: ${nextBars} bars).`);
+    window.requestAnimationFrame(() => {
+      const el = rackTimelineScrollRef.current;
+      if (el) {
+        el.scrollLeft = el.scrollWidth;
+        setRackScrollLeft(el.scrollLeft);
+        if (rackRulerViewportRef.current) {
+          rackRulerViewportRef.current.scrollLeft = el.scrollLeft;
+        }
+      }
+    });
+  }, [sequencer, showNotice]);
+
+  const startRackTimelineInteraction = (
+    e: React.PointerEvent<HTMLDivElement>,
+    isBarRuler: boolean
+  ) => {
+    if (e.button !== 0) return;
+    const contentEl = e.currentTarget;
+    const rect = contentEl.getBoundingClientRect();
+    const rowH = 40;
+    const maxY = tracks.length * rowH - 1;
+    const startX = Math.max(0, Math.min(rackContentWidth, e.clientX - rect.left));
+    const startY = Math.max(0, Math.min(maxY, e.clientY - rect.top));
+    let dragged = false;
+
+    const updateSelectionFromDrag = (clientX: number, clientY: number) => {
+      const curX = Math.max(0, Math.min(rackContentWidth, clientX - rect.left));
+      const curY = Math.max(0, Math.min(maxY, clientY - rect.top));
+      const minX = Math.min(startX, curX);
+      const maxX = Math.max(startX, curX);
+      const startBeat = minX / rackPxPerBeat;
+      const endBeat = Math.max(startBeat + 0.01, maxX / rackPxPerBeat);
+      const startBar = Math.max(0, Math.floor(startBeat / 4));
+      const endBar = Math.min(
+        Math.max(0, transport.arrangementBars - 1),
+        Math.floor(endBeat / 4)
+      );
+
+      let channels: number[];
+      if (isBarRuler) {
+        channels = tracks.map((t) => t.channel);
+      } else {
+        const minY = Math.min(startY, curY);
+        const maxSelY = Math.max(startY, curY);
+        const firstTrack = Math.max(0, Math.floor(minY / rowH));
+        const lastTrack = Math.min(tracks.length - 1, Math.floor(maxSelY / rowH));
+        channels = [];
+        for (let ch = firstTrack; ch <= lastTrack; ch++) {
+          channels.push(ch);
+        }
+        setRackMarquee({
+          left: minX,
+          top: minY,
+          width: Math.max(2, maxX - minX),
+          height: Math.max(2, maxSelY - minY),
+        });
+      }
+
+      setRackSelection({
+        startBeats: startBar * 4,
+        endBeats: (endBar + 1) * 4,
+        channels,
+      });
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const curX = Math.max(0, Math.min(rackContentWidth, ev.clientX - rect.left));
+      const curY = Math.max(0, Math.min(maxY, ev.clientY - rect.top));
+      if (!dragged && Math.hypot(curX - startX, isBarRuler ? 0 : curY - startY) > 4) {
+        dragged = true;
+      }
+      if (!dragged) return;
+      updateSelectionFromDrag(ev.clientX, ev.clientY);
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setRackMarquee(null);
+
+      if (!dragged) {
+        // Plain click: clear selection and move playhead there
+        setRackSelection(null);
+        const clickX = Math.max(0, Math.min(rackContentWidth, ev.clientX - rect.left));
+        const clickBeat = clickX / rackPxPerBeat;
+        const snapped = isBarRuler
+          ? Math.floor(clickBeat / 4) * 4
+          : Math.max(0, Math.round(clickBeat));
+        sequencer.seekBeats(snapped);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // Rack mode keyboard shortcuts (Escape, Delete/Backspace, Ctrl/Cmd+C, V, D, Z)
+  useEffect(() => {
+    if (workspaceView === 'editor') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          return;
+        }
+      }
+
+      if (e.key === 'Escape' && rackSelection) {
+        e.preventDefault();
+        setRackSelection(null);
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && rackSelection) {
+        e.preventDefault();
+        handleRackClearSection();
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'c') {
+        e.preventDefault();
+        handleRackCopySection();
+      } else if (key === 'v') {
+        e.preventDefault();
+        handleRackPasteSection();
+      } else if (key === 'd') {
+        e.preventDefault();
+        handleRackDuplicateSection();
+      } else if (e.shiftKey && key === 'z') {
+        e.preventDefault();
+        sequencer.redo();
+      } else if (key === 'z') {
+        e.preventDefault();
+        sequencer.undo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    workspaceView,
+    rackSelection,
+    handleRackClearSection,
+    handleRackCopySection,
+    handleRackPasteSection,
+    handleRackDuplicateSection,
+    sequencer,
+  ]);
 
   const progressRatio =
     transport.totalDurationSec > 0
@@ -501,14 +976,23 @@ export default function App() {
 
       {/* Top Studio Bar (3-zone contract) */}
       <header className="h-14 shrink-0 border-b border-white/[0.08] bg-[#111419] px-4 flex items-center justify-between gap-4">
-        {/* Zone 1: Wordmark & Version */}
-        <div className="flex items-baseline gap-2 whitespace-nowrap shrink-0">
-          <span className="font-display text-base font-bold tracking-tight text-white">
-            Cadence Studio
-          </span>
-          <span className="font-mono-tabular text-[11px] font-medium text-slate-400">
-            v{appVersion}
-          </span>
+        {/* Zone 1: Wordmark, Version & Editable Project Title */}
+        <div className="flex items-center gap-2 whitespace-nowrap min-w-0 shrink-0">
+          <div className="flex items-baseline gap-2">
+            <span className="font-display text-base font-bold tracking-tight text-white">
+              Cadence Studio
+            </span>
+            <span className="font-mono-tabular text-[11px] font-medium text-slate-400">
+              v{appVersion}
+            </span>
+          </div>
+          <span className="text-white/15 hidden md:inline" aria-hidden="true">/</span>
+          <div className="hidden md:flex items-center">
+            <ProjectNameInput
+              value={transport.projectName}
+              onCommit={(name) => sequencer.setProjectName(name)}
+            />
+          </div>
         </div>
 
         {/* Zone 2: Hardware MIDI + Master Output */}
@@ -856,184 +1340,447 @@ export default function App() {
       <main className="flex-1 min-h-0 flex flex-col gap-2.5 px-4 py-3 overflow-hidden">
         {workspaceView !== 'editor' && (
           <div
-            className={`border border-white/[0.08] rounded-md bg-[#111419] overflow-y-auto studio-scroll ${
-              workspaceView === 'split' ? 'h-[36%] min-h-[148px] shrink-0' : 'flex-1 min-h-0'
+            className={`flex flex-col border border-white/[0.08] rounded-md bg-[#111419] overflow-hidden ${
+              workspaceView === 'split' ? 'h-[40%] min-h-[172px] shrink-0' : 'flex-1 min-h-0'
             }`}
           >
-            {/* Rack Column Header */}
-            <div className="sticky top-0 z-10 grid grid-cols-[34px_minmax(128px,170px)_minmax(140px,184px)_76px_minmax(70px,94px)_minmax(110px,1fr)_52px_88px] items-center gap-2.5 px-3 py-2 bg-[#161a21] border-b border-white/[0.08] text-xs font-medium text-slate-400">
-              <span>Ch</span>
-              <span>Track &amp; Input</span>
-              <span>SoundFont Instrument</span>
-              <span>Mix</span>
-              <span>Level</span>
-              <span>Timeline Events</span>
-              <span className="text-right">Notes</span>
-              <span className="text-right">
+            {/* Rack Arrangement & Section Toolbar */}
+            <div className="shrink-0 bg-[#141820] border-b border-white/[0.08] px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 flex-wrap">
+                {/* Copy / Paste / Dup / Clear / Undo */}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={handleRackCopySection}
+                    disabled={!rackSelection}
+                    title="Copy selected section (Ctrl/Cmd+C)"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-slate-200 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRackPasteSection}
+                    disabled={!sectionClipboard || sectionClipboard.items.length === 0}
+                    title="Paste copied section at current playhead bar (Ctrl/Cmd+V)"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-slate-200 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <Clipboard className="w-3 h-3" />
+                    Paste
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRackDuplicateSection}
+                    disabled={!rackSelection}
+                    title="Duplicate selected section immediately after itself (Ctrl/Cmd+D)"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-slate-200 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <CopyPlus className="w-3 h-3" />
+                    Dup
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRackClearSection}
+                    disabled={!rackSelection}
+                    title="Clear notes in selected section (Delete)"
+                    className="p-1.5 rounded bg-[#1b2029] hover:bg-red-500/20 border border-white/10 text-slate-300 hover:text-red-300 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => sequencer.undo()}
+                    disabled={!sequencer.canUndo()}
+                    title="Undo last arrangement edit (Ctrl/Cmd+Z)"
+                    className="p-1.5 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-slate-300 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                  </button>
+                </div>
+
+                {/* Section Readout & Explicit Deselect */}
+                {rackSelection ? (
+                  <div className="inline-flex items-center gap-1.5 pl-1">
+                    <span className="font-mono-tabular text-[11px] text-amber-300">
+                      {formatSelectionLabel(rackSelection)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRackSelection(null)}
+                      title="Clear selection (Esc or click timeline)"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-[11px] text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                      Deselect
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-[11px] text-slate-500 hidden xl:inline">
+                    Click timeline to seek · Drag across tracks to select area (or Bar Ruler for all tracks)
+                  </span>
+                )}
+              </div>
+
+              {/* Right Group: Add Empty Bars + Rack Timeline Zoom */}
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => sequencer.clearAllTracks()}
-                  className="text-slate-400 hover:text-red-400 transition-colors cursor-pointer"
-                  title="Clear all 16 tracks"
+                  onClick={handleAddFourBars}
+                  title="Append 4 empty bars to add new sections"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1b2029] hover:bg-[#242b36] border border-white/10 text-amber-300 font-medium cursor-pointer whitespace-nowrap"
                 >
-                  Reset
+                  <Plus className="w-3 h-3" />
+                  4 Bars
                 </button>
-              </span>
-            </div>
 
-            {/* 16 Channel Rows */}
-            <div className="divide-y divide-white/[0.05]">
-              {tracks.map((track) => {
-                const anySolo = tracks.some((t) => t.solo);
-                const isAudible = !track.muted && (!anySolo || track.solo);
-                const isEditing = workspaceView !== 'rack' && editingChannel === track.channel;
-
-                return (
-                  <div
-                    key={track.channel}
-                    className={`grid grid-cols-[34px_minmax(128px,170px)_minmax(140px,184px)_76px_minmax(70px,94px)_minmax(110px,1fr)_52px_88px] items-center gap-2.5 px-3 h-10 transition-colors ${
-                      isEditing
-                        ? 'bg-amber-500/[0.11]'
-                        : track.armed
-                        ? 'bg-amber-500/[0.06]'
-                        : 'hover:bg-white/[0.025]'
+                <div className="flex items-center gap-1 bg-[#0a0c0f] border border-white/10 rounded px-1 py-0.5">
+                  <button
+                    type="button"
+                    aria-label="Rack Zoom Out"
+                    onClick={() => {
+                      const base = rackZoomFit ? rackPxPerBeat : rackCustomPxPerBeat;
+                      setRackZoomFit(false);
+                      setRackCustomPxPerBeat(Math.max(10, Math.round(base / 1.3)));
+                    }}
+                    className="p-1 text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRackZoomFit(true);
+                      setRackScrollLeft(0);
+                      if (rackTimelineScrollRef.current) rackTimelineScrollRef.current.scrollLeft = 0;
+                      if (rackRulerViewportRef.current) rackRulerViewportRef.current.scrollLeft = 0;
+                    }}
+                    title="Fit entire song in Rack timeline"
+                    className={`px-1.5 py-0.5 text-[11px] font-mono-tabular rounded-xs cursor-pointer ${
+                      rackZoomFit ? 'text-amber-300 font-medium' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    {/* Channel Number */}
-                    <span className="font-mono-tabular text-xs text-slate-400">
-                      {String(track.channel + 1).padStart(2, '0')}
-                    </span>
+                    {rackZoomFit ? 'Fit' : `${Math.round((rackPxPerBeat / 28) * 100)}%`}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Rack Zoom In"
+                    onClick={() => {
+                      const base = rackZoomFit ? rackPxPerBeat : rackCustomPxPerBeat;
+                      setRackZoomFit(false);
+                      setRackCustomPxPerBeat(Math.min(112, Math.max(12, Math.round(base * 1.3))));
+                    }}
+                    className="p-1 text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
 
-                    {/* Track Name + Arm Toggle */}
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <button
-                        type="button"
-                        onClick={(e) => sequencer.setTrackArmed(track.channel, !e.shiftKey)}
-                        title="Arm track for MIDI/QWERTY input (Shift+Click for multi-arm)"
-                        className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors shrink-0 cursor-pointer ${
-                          track.armed
-                            ? 'bg-amber-500 text-zinc-950 border-amber-400'
-                            : 'bg-[#191d25] text-slate-400 border-white/10 hover:text-white'
+            {/* Rack Synchronized Header Row: Left Channel Columns + Right Bar Ruler */}
+            <div className="shrink-0 flex items-stretch bg-[#161a21] border-b border-white/[0.08]">
+              <div className="w-[540px] lg:w-[580px] shrink-0 grid grid-cols-[26px_minmax(118px,1fr)_142px_66px_68px_36px_74px] items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-400 border-r border-white/[0.08]">
+                <span>Ch</span>
+                <span>Track &amp; Input</span>
+                <span>Instrument</span>
+                <span>Mix</span>
+                <span>Level</span>
+                <span className="text-right">Notes</span>
+                <span className="text-right">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sequencer.clearAllTracks();
+                      setRackSelection(null);
+                    }}
+                    className="text-slate-400 hover:text-red-400 transition-colors cursor-pointer"
+                    title="Clear all 16 tracks"
+                  >
+                    Reset
+                  </button>
+                </span>
+              </div>
+
+              {/* Scroll-synced Arrangement Bar Ruler */}
+              <div
+                ref={rackRulerViewportRef}
+                className="flex-1 min-w-[200px] overflow-hidden relative select-none"
+              >
+                <div
+                  onPointerDown={(e) => startRackTimelineInteraction(e, true)}
+                  style={{ width: rackContentWidth }}
+                  className="h-7 relative cursor-crosshair bg-[#13171e]"
+                >
+                  {rackBars.map((barIdx) => {
+                    const barLeft = barIdx * 4 * rackPxPerBeat;
+                    const barWidth = 4 * rackPxPerBeat;
+                    const showLabel =
+                      rackPxPerBeat >= 14 || barIdx % 4 === 0;
+                    const isExtendedEmpty = barIdx * 4 >= songEndBeats && songEndBeats > 0;
+                    return (
+                      <div
+                        key={barIdx}
+                        style={{ left: barLeft, width: barWidth }}
+                        className={`absolute top-0 bottom-0 border-l border-white/15 pl-1 flex items-center text-[10px] font-mono-tabular ${
+                          isExtendedEmpty ? 'bg-white/[0.02] text-slate-500' : 'text-slate-300'
                         }`}
                       >
-                        Arm
-                      </button>
-                      <TrackNameInput
-                        channel={track.channel}
-                        value={track.name}
-                        onCommit={(nextName) => sequencer.setTrackName(track.channel, nextName)}
-                      />
-                    </div>
+                        {showLabel ? barIdx + 1 : ''}
+                      </div>
+                    );
+                  })}
 
-                    {/* SoundFont Instrument Dropdown */}
-                    <select
-                      aria-label={`Track ${track.channel + 1} Instrument`}
-                      value={track.instrumentId}
-                      onChange={(e) => sequencer.setTrackInstrument(track.channel, e.target.value)}
-                      className="bg-[#181c23] border border-white/10 rounded px-2 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer min-w-0"
+                  {/* Selected Section Highlight on Ruler */}
+                  {rackSelection && (
+                    <div
+                      style={{
+                        left: rackSelection.startBeats * rackPxPerBeat,
+                        width: Math.max(
+                          6,
+                          (rackSelection.endBeats - rackSelection.startBeats) * rackPxPerBeat
+                        ),
+                      }}
+                      className="absolute top-0 bottom-0 bg-amber-500/25 border-x border-amber-400 pointer-events-none"
+                    />
+                  )}
+
+                  {/* Playhead Triangle */}
+                  <div
+                    style={{ left: playheadBeats * rackPxPerBeat - 4 }}
+                    className="absolute bottom-0 w-0 h-0 border-l-4 border-r-4 border-t-6 border-l-transparent border-r-transparent border-t-amber-400 pointer-events-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Vertically Scrollable 16-Track Split Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto studio-scroll flex items-start">
+              {/* Left Fixed Track Controls */}
+              <div className="w-[540px] lg:w-[580px] shrink-0 divide-y divide-white/[0.05] border-r border-white/[0.08]">
+                {tracks.map((track) => {
+                  const isEditing = workspaceView !== 'rack' && editingChannel === track.channel;
+
+                  return (
+                    <div
+                      key={track.channel}
+                      className={`grid grid-cols-[26px_minmax(118px,1fr)_142px_66px_68px_36px_74px] items-center gap-2 px-3 h-10 transition-colors ${
+                        isEditing
+                          ? 'bg-amber-500/[0.11]'
+                          : track.armed
+                          ? 'bg-amber-500/[0.06]'
+                          : 'hover:bg-white/[0.025]'
+                      }`}
                     >
-                      {GM_INSTRUMENTS.map((inst) => (
-                        <option key={inst.id} value={inst.id}>
-                          {inst.name}
-                        </option>
-                      ))}
-                    </select>
+                      {/* Channel Number */}
+                      <span className="font-mono-tabular text-xs text-slate-400">
+                        {String(track.channel + 1).padStart(2, '0')}
+                      </span>
 
-                    {/* Mute / Solo */}
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => sequencer.toggleTrackMute(track.channel)}
-                        aria-pressed={track.muted}
-                        title="Mute track"
-                        className={`w-8 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
-                          track.muted
-                            ? 'bg-red-500/20 border-red-500/50 text-red-300'
-                            : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
-                        }`}
+                      {/* Arm + Inline Track Name */}
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={(e) => sequencer.setTrackArmed(track.channel, !e.shiftKey)}
+                          title="Arm track for MIDI/QWERTY input (Shift+Click for multi-arm)"
+                          className={`px-1.5 py-0.5 rounded text-[11px] font-semibold border transition-colors shrink-0 cursor-pointer ${
+                            track.armed
+                              ? 'bg-amber-500 text-zinc-950 border-amber-400'
+                              : 'bg-[#191d25] text-slate-400 border-white/10 hover:text-white'
+                          }`}
+                        >
+                          Arm
+                        </button>
+                        <TrackNameInput
+                          channel={track.channel}
+                          value={track.name}
+                          onCommit={(nextName) => sequencer.setTrackName(track.channel, nextName)}
+                        />
+                      </div>
+
+                      {/* SoundFont Instrument Dropdown */}
+                      <select
+                        aria-label={`Track ${track.channel + 1} Instrument`}
+                        value={track.instrumentId}
+                        onChange={(e) => sequencer.setTrackInstrument(track.channel, e.target.value)}
+                        className="bg-[#181c23] border border-white/10 rounded px-1.5 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer min-w-0"
                       >
-                        M
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => sequencer.toggleTrackSolo(track.channel)}
-                        aria-pressed={track.solo}
-                        title="Solo track"
-                        className={`w-8 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
-                          track.solo
-                            ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                            : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        S
-                      </button>
+                        {GM_INSTRUMENTS.map((inst) => (
+                          <option key={inst.id} value={inst.id}>
+                            {inst.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      {/* Mute / Solo */}
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => sequencer.toggleTrackMute(track.channel)}
+                          aria-pressed={track.muted}
+                          title="Mute track"
+                          className={`w-7 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            track.muted
+                              ? 'bg-red-500/20 border-red-500/50 text-red-300'
+                              : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          M
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => sequencer.toggleTrackSolo(track.channel)}
+                          aria-pressed={track.solo}
+                          title="Solo track"
+                          className={`w-7 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            track.solo
+                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                              : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          S
+                        </button>
+                      </div>
+
+                      {/* Volume Slider */}
+                      <div className="flex items-center gap-1 min-w-0">
+                        {track.muted ? (
+                          <VolumeX className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        )}
+                        <input
+                          type="range"
+                          aria-label={`Track ${track.channel + 1} Volume`}
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={track.volume}
+                          onChange={(e) => sequencer.setTrackVolume(track.channel, parseFloat(e.target.value))}
+                          className="studio-slider w-full min-w-0"
+                        />
+                      </div>
+
+                      {/* Note Count */}
+                      <span className="font-mono-tabular text-xs text-slate-400 text-right">
+                        {track.notes.length}
+                      </span>
+
+                      {/* Edit & Clear Track */}
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingChannel(track.channel);
+                            if (workspaceView === 'rack') setWorkspaceView('split');
+                          }}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                            isEditing
+                              ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                              : 'bg-[#191d25] border-white/10 text-slate-300 hover:text-white hover:border-white/25'
+                          }`}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => sequencer.clearTrack(track.channel)}
+                          disabled={track.notes.length === 0}
+                          aria-label={`Clear Track ${track.channel + 1}`}
+                          className="p-1 text-slate-500 hover:text-red-400 disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
+                  );
+                })}
+              </div>
 
-                    {/* Volume Slider */}
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {track.muted ? (
-                        <VolumeX className="w-3.5 h-3.5 text-red-400 shrink-0" />
-                      ) : (
-                        <Volume2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                      )}
-                      <input
-                        type="range"
-                        aria-label={`Track ${track.channel + 1} Volume`}
-                        min={0}
-                        max={1}
-                        step={0.01}
-                        value={track.volume}
-                        onChange={(e) => sequencer.setTrackVolume(track.channel, parseFloat(e.target.value))}
-                        className="studio-slider w-full min-w-0"
-                      />
-                    </div>
+              {/* Right Horizontally Scrollable & Zoomable Arrangement Timeline */}
+              <div
+                ref={rackTimelineScrollRef}
+                onScroll={(e) => {
+                  const sl = e.currentTarget.scrollLeft;
+                  setRackScrollLeft(sl);
+                  if (rackRulerViewportRef.current) {
+                    rackRulerViewportRef.current.scrollLeft = sl;
+                  }
+                }}
+                onWheel={(e) => {
+                  if (e.ctrlKey || e.metaKey) {
+                    e.preventDefault();
+                    const base = rackZoomFit ? rackPxPerBeat : rackCustomPxPerBeat;
+                    setRackZoomFit(false);
+                    setRackCustomPxPerBeat(
+                      Math.max(10, Math.min(112, Math.round(base * (e.deltaY < 0 ? 1.15 : 0.87))))
+                    );
+                  }
+                }}
+                className="flex-1 min-w-[200px] overflow-x-auto overflow-y-hidden studio-scroll"
+              >
+                <div
+                  onPointerDown={(e) => startRackTimelineInteraction(e, false)}
+                  style={{ width: rackContentWidth }}
+                  className="relative divide-y divide-white/[0.05] cursor-crosshair"
+                >
+                  {tracks.map((track) => {
+                    const anySolo = tracks.some((t) => t.solo);
+                    const isAudible = !track.muted && (!anySolo || track.solo);
+                    const isEditing = workspaceView !== 'rack' && editingChannel === track.channel;
+                    const highlightSection = Boolean(
+                      rackSelection && rackSelection.channels.includes(track.channel)
+                    );
 
-                    {/* Full-fidelity Canvas Note Timeline Strip */}
-                    <div className="min-w-0">
-                      <TrackTimelineCanvas
-                        notes={track.notes}
-                        totalRefDurationSec={transport.referenceDurationSec}
-                        playheadRatio={progressRatio}
-                        hasSongDuration={transport.totalDurationSec > 0}
-                        audible={isAudible}
-                        onSeekRatio={(ratio) => sequencer.seek(ratio * transport.totalDurationSec)}
-                      />
-                    </div>
-
-                    {/* Note Count */}
-                    <span className="font-mono-tabular text-xs text-slate-400 text-right">
-                      {track.notes.length}
-                    </span>
-
-                    {/* Edit & Clear Track */}
-                    <div className="flex items-center justify-end gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingChannel(track.channel);
-                          if (workspaceView === 'rack') setWorkspaceView('split');
-                        }}
-                        className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                    return (
+                      <div
+                        key={track.channel}
+                        className={`h-10 flex items-center ${
                           isEditing
-                            ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                            : 'bg-[#191d25] border-white/10 text-slate-300 hover:text-white hover:border-white/25'
+                            ? 'bg-amber-500/[0.11]'
+                            : track.armed
+                            ? 'bg-amber-500/[0.06]'
+                            : ''
                         }`}
                       >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => sequencer.clearTrack(track.channel)}
-                        disabled={track.notes.length === 0}
-                        aria-label={`Clear Track ${track.channel + 1}`}
-                        className="p-1 text-slate-500 hover:text-red-400 disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+                        <TrackTimelineCanvas
+                          notes={track.notes}
+                          refSecToBeats={(s) => sequencer.refSecToBeats(s)}
+                          pxPerBeat={rackPxPerBeat}
+                          contentWidth={rackContentWidth}
+                          viewportWidth={rackViewportWidth}
+                          scrollLeft={rackScrollLeft}
+                          playheadBeats={playheadBeats}
+                          songEndBeats={songEndBeats}
+                          audible={isAudible}
+                          sectionRange={
+                            rackSelection
+                              ? {
+                                  startBeats: rackSelection.startBeats,
+                                  endBeats: rackSelection.endBeats,
+                                }
+                              : null
+                          }
+                          highlightSection={highlightSection}
+                        />
+                      </div>
+                    );
+                  })}
+
+                  {/* Live 2D drag selection marquee */}
+                  {rackMarquee && (
+                    <div
+                      style={{
+                        left: rackMarquee.left,
+                        top: rackMarquee.top,
+                        width: rackMarquee.width,
+                        height: rackMarquee.height,
+                      }}
+                      className="absolute z-20 bg-amber-400/15 border border-amber-400/80 pointer-events-none"
+                    />
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -1047,6 +1794,8 @@ export default function App() {
               onChangeChannel={setEditingChannel}
               playheadBeats={sequencer.getPlayheadBeats()}
               bpm={transport.bpm}
+              arrangementBars={transport.arrangementBars}
+              onAddBars={handleAddFourBars}
               quantizeGrid={transport.quantize}
               onChangeQuantize={(grid) => sequencer.setQuantize(grid)}
               onClose={() => setWorkspaceView('rack')}
@@ -1228,6 +1977,91 @@ export default function App() {
             })}
         </div>
       </footer>
+
+      {/* Export MIDI Naming Dialog */}
+      {isExportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+          onClick={() => setIsExportModalOpen(false)}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="export-midi-title"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              confirmExportMidi(exportNameDraft);
+            }}
+            className="w-full max-w-md bg-[#13161b] border border-white/15 rounded-lg shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between">
+              <h2 id="export-midi-title" className="font-display text-sm font-semibold text-white">
+                Export MIDI File
+              </h2>
+              <button
+                type="button"
+                aria-label="Close export dialog"
+                onClick={() => setIsExportModalOpen(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-4 space-y-3">
+              <div>
+                <label
+                  htmlFor="export-filename-input"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  File Name
+                </label>
+                <div className="flex items-center bg-[#0a0c0f] border border-white/15 focus-within:border-amber-500 rounded overflow-hidden">
+                  <input
+                    ref={exportInputRef}
+                    id="export-filename-input"
+                    type="text"
+                    maxLength={64}
+                    placeholder="My Song Title"
+                    value={exportNameDraft}
+                    onChange={(e) => setExportNameDraft(e.target.value)}
+                    className="flex-1 min-w-0 bg-transparent px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none select-text"
+                  />
+                  <span className="px-2.5 py-2 text-xs font-mono-tabular text-slate-400 bg-white/[0.03] border-l border-white/10 select-none">
+                    .mid
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between text-xs text-slate-400 font-mono-tabular pt-0.5">
+                <span>
+                  {tracks.filter((t) => t.notes.length > 0).length} active tracks ·{' '}
+                  {tracks.reduce((acc, t) => acc + t.notes.length, 0)} notes
+                </span>
+                <span>{transport.bpm} BPM</span>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-[#101318] border-t border-white/[0.08] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsExportModalOpen(false)}
+                className="px-3 py-1.5 rounded text-xs font-medium text-slate-300 hover:text-white bg-[#1a1f27] hover:bg-[#232934] border border-white/10 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-xs font-semibold text-zinc-950 bg-amber-500 hover:bg-amber-400 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Save .MID
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
