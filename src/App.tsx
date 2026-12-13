@@ -48,6 +48,27 @@ interface RackSelection {
   channels: number[];
 }
 
+interface SaveFilePickerOptions {
+  suggestedName?: string;
+  types?: Array<{
+    description?: string;
+    accept: Record<string, string[]>;
+  }>;
+  excludeAcceptAllOption?: boolean;
+}
+
+interface WritableFileStreamLike {
+  write: (data: Blob) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+interface FileSystemFileHandleLike {
+  name: string;
+  createWritable: () => Promise<WritableFileStreamLike>;
+}
+
+type ShowSaveFilePickerFn = (options?: SaveFilePickerOptions) => Promise<FileSystemFileHandleLike>;
+
 const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11]);
 
 interface PianoKey {
@@ -155,12 +176,14 @@ function TrackTimelineCanvas({
       }
     }
 
-    // Beat & bar grid lines
+    // Beat & bar grid lines (thin out sub-divisions when zoomed far out for long songs)
     const firstBeat = Math.max(0, Math.floor(scrollLeft / pxPerBeat));
     const lastBeat = Math.ceil((scrollLeft + viewW) / pxPerBeat);
+    const barStep = pxPerBeat < 3.2 ? 16 : pxPerBeat < 6 ? 8 : 4;
     for (let b = firstBeat; b <= lastBeat; b++) {
       const isBar = b % 4 === 0;
       if (!isBar && pxPerBeat < 24) continue;
+      if (isBar && b % barStep !== 0) continue;
       const gx = b * pxPerBeat - scrollLeft;
       if (gx < 0 || gx > viewW) continue;
       ctx.fillStyle = isBar ? 'rgba(255, 255, 255, 0.09)' : 'rgba(255, 255, 255, 0.03)';
@@ -324,6 +347,7 @@ export default function App() {
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rackTimelineScrollRef = useRef<HTMLDivElement | null>(null);
   const rackRulerViewportRef = useRef<HTMLDivElement | null>(null);
+  const prevRackPlayheadRef = useRef<number>(0);
   const pointerPressedNoteRef = useRef<number | null>(null);
   const isPointerDownRef = useRef(false);
 
@@ -350,6 +374,7 @@ export default function App() {
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
   const [exportNameDraft, setExportNameDraft] = useState<string>('');
+  const [isSavingExport, setIsSavingExport] = useState<boolean>(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('rack');
   const [editingChannel, setEditingChannel] = useState<number>(0);
@@ -591,27 +616,100 @@ export default function App() {
     return cleaned || `cadence-session-${transport.bpm}bpm`;
   };
 
-  const confirmExportMidi = (rawName: string) => {
+  const isCrossOriginFrame = (() => {
+    try {
+      return window.self !== window.top && !window.top?.location.origin;
+    } catch {
+      return true;
+    }
+  })();
+
+  const supportsSavePicker =
+    !isCrossOriginFrame &&
+    typeof (window as unknown as { showSaveFilePicker?: ShowSaveFilePickerFn }).showSaveFilePicker ===
+      'function';
+
+  const triggerFallbackDownload = (blob: Blob, fileName: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const confirmExportMidi = async (rawName: string) => {
+    if (isSavingExport) return;
     const totalNotes = tracks.reduce((acc, t) => acc + t.notes.length, 0);
     if (totalNotes === 0) {
       setIsExportModalOpen(false);
       showNotice('Record notes or load a MIDI sequence before exporting.');
       return;
     }
+
     const cleanStem = sanitizeMidiFileStem(rawName);
-    const displayTitle = rawName.trim().replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
-    sequencer.setProjectName(displayTitle);
-    const blob = sequencer.exportMidiBlob(displayTitle);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${cleanStem}.mid`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    setIsExportModalOpen(false);
-    showNotice(`Exported "${cleanStem}.mid" (${totalNotes} notes at ${transport.bpm} BPM).`);
+    const suggestedFileName = `${cleanStem}.mid`;
+    const pickerFn = (window as unknown as { showSaveFilePicker?: ShowSaveFilePickerFn })
+      .showSaveFilePicker;
+
+    setIsSavingExport(true);
+    try {
+      if (typeof pickerFn === 'function') {
+        try {
+          const fileHandle = await pickerFn({
+            suggestedName: suggestedFileName,
+            types: [
+              {
+                description: 'Standard MIDI File (.mid)',
+                accept: { 'audio/midi': ['.mid', '.midi'] },
+              },
+            ],
+          });
+          const chosenTitle =
+            fileHandle.name.replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
+          sequencer.setProjectName(chosenTitle);
+          const blob = sequencer.exportMidiBlob(chosenTitle);
+          const writable = await fileHandle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          setIsExportModalOpen(false);
+          showNotice(
+            `Saved "${fileHandle.name}" to your chosen location (${totalNotes} notes at ${transport.bpm} BPM).`
+          );
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+          // Fall back to standard browser download when blocked (e.g. embedded preview iframe)
+          const displayTitle =
+            rawName.trim().replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
+          sequencer.setProjectName(displayTitle);
+          const blob = sequencer.exportMidiBlob(displayTitle);
+          triggerFallbackDownload(blob, suggestedFileName);
+          setIsExportModalOpen(false);
+          const blockedInFrame = err instanceof DOMException && err.name === 'SecurityError';
+          showNotice(
+            blockedInFrame
+              ? `Downloaded "${suggestedFileName}" to Downloads (folder picker requires opening outside the preview frame or enabling browser "Ask where to save").`
+              : `Saved "${suggestedFileName}" (${totalNotes} notes at ${transport.bpm} BPM).`
+          );
+          return;
+        }
+      }
+
+      const displayTitle =
+        rawName.trim().replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
+      sequencer.setProjectName(displayTitle);
+      const blob = sequencer.exportMidiBlob(displayTitle);
+      triggerFallbackDownload(blob, suggestedFileName);
+      setIsExportModalOpen(false);
+      showNotice(`Saved "${suggestedFileName}" (${totalNotes} notes at ${transport.bpm} BPM).`);
+    } finally {
+      setIsSavingExport(false);
+    }
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
@@ -635,13 +733,17 @@ export default function App() {
     return () => observer.disconnect();
   }, [workspaceView]);
 
-  const arrangementBeats = Math.max(16, transport.arrangementBars * 4);
-  const songEndBeats = sequencer.refSecToBeats(transport.referenceDurationSec);
   const playheadBeats = (transport.playheadSec * transport.bpm) / 60;
+  const arrangementBeats = Math.max(
+    16,
+    transport.arrangementBars * 4,
+    transport.isRecording ? Math.ceil((playheadBeats + 4) / 4) * 4 : 0
+  );
+  const songEndBeats = sequencer.refSecToBeats(transport.referenceDurationSec);
 
   const rackPxPerBeat = useMemo(() => {
     if (rackZoomFit) {
-      return Math.max(8, rackViewportWidth / arrangementBeats);
+      return Math.max(1.2, rackViewportWidth / arrangementBeats);
     }
     return rackCustomPxPerBeat;
   }, [rackZoomFit, rackViewportWidth, arrangementBeats, rackCustomPxPerBeat]);
@@ -650,6 +752,49 @@ export default function App() {
     rackViewportWidth,
     Math.round(arrangementBeats * rackPxPerBeat)
   );
+
+  // Follow playhead horizontally in Rack Mode during playback, recording, loop, or seek/stop
+  useEffect(() => {
+    const prevBeats = prevRackPlayheadRef.current;
+    prevRackPlayheadRef.current = playheadBeats;
+    if (workspaceView === 'editor') return;
+
+    const el = rackTimelineScrollRef.current;
+    if (!el) return;
+
+    const viewW = el.clientWidth;
+    const maxScroll = Math.max(0, el.scrollWidth - viewW);
+    if (maxScroll <= 0) return;
+
+    const playheadX = playheadBeats * rackPxPerBeat;
+    const curLeft = el.scrollLeft;
+    const playheadMoved = Math.abs(playheadBeats - prevBeats) > 0.0001;
+
+    let targetScroll: number | null = null;
+    if (transport.isPlaying) {
+      if (playheadX > curLeft + viewW - 36 || playheadX < curLeft) {
+        targetScroll = Math.min(
+          maxScroll,
+          Math.max(0, Math.round(playheadX - Math.min(72, viewW * 0.14)))
+        );
+      }
+    } else if (playheadBeats === 0 && prevBeats > 0 && curLeft > 0) {
+      targetScroll = 0;
+    } else if (playheadMoved && (playheadX > curLeft + viewW - 24 || playheadX < curLeft)) {
+      targetScroll = Math.min(
+        maxScroll,
+        Math.max(0, Math.round(playheadX - Math.min(72, viewW * 0.14)))
+      );
+    }
+
+    if (targetScroll !== null && targetScroll !== curLeft) {
+      el.scrollLeft = targetScroll;
+      if (rackRulerViewportRef.current) {
+        rackRulerViewportRef.current.scrollLeft = targetScroll;
+      }
+      setRackScrollLeft(targetScroll);
+    }
+  }, [workspaceView, transport.isPlaying, playheadBeats, rackPxPerBeat, rackContentWidth]);
 
   const rackBars = useMemo(() => {
     const count = Math.ceil(arrangementBeats / 4);
@@ -781,31 +926,38 @@ export default function App() {
     });
   }, [sequencer, showNotice]);
 
+  const stepRackZoom = (current: number, factor: number) => {
+    const next = current * factor;
+    return Math.max(2, Math.min(112, Number(next.toFixed(2))));
+  };
+
   const startRackTimelineInteraction = (
     e: React.PointerEvent<HTMLDivElement>,
     isBarRuler: boolean
   ) => {
     if (e.button !== 0) return;
     const contentEl = e.currentTarget;
-    const rect = contentEl.getBoundingClientRect();
+    const startRect = contentEl.getBoundingClientRect();
     const rowH = 40;
     const maxY = tracks.length * rowH - 1;
-    const startX = Math.max(0, Math.min(rackContentWidth, e.clientX - rect.left));
-    const startY = Math.max(0, Math.min(maxY, e.clientY - rect.top));
+    const startX = Math.max(0, Math.min(rackContentWidth, e.clientX - startRect.left));
+    const startY = Math.max(0, Math.min(maxY, e.clientY - startRect.top));
+    const maxBarIdx = Math.max(0, Math.ceil(arrangementBeats / 4) - 1);
     let dragged = false;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+    let rafId = 0;
 
     const updateSelectionFromDrag = (clientX: number, clientY: number) => {
-      const curX = Math.max(0, Math.min(rackContentWidth, clientX - rect.left));
-      const curY = Math.max(0, Math.min(maxY, clientY - rect.top));
+      const liveRect = contentEl.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(rackContentWidth, clientX - liveRect.left));
+      const curY = Math.max(0, Math.min(maxY, clientY - liveRect.top));
       const minX = Math.min(startX, curX);
       const maxX = Math.max(startX, curX);
       const startBeat = minX / rackPxPerBeat;
       const endBeat = Math.max(startBeat + 0.01, maxX / rackPxPerBeat);
       const startBar = Math.max(0, Math.floor(startBeat / 4));
-      const endBar = Math.min(
-        Math.max(0, transport.arrangementBars - 1),
-        Math.floor(endBeat / 4)
-      );
+      const endBar = Math.min(maxBarIdx, Math.floor(endBeat / 4));
 
       let channels: number[];
       if (isBarRuler) {
@@ -834,25 +986,89 @@ export default function App() {
       });
     };
 
+    const tickAutoScroll = () => {
+      rafId = 0;
+      if (!dragged) return;
+
+      const hScrollEl = rackTimelineScrollRef.current;
+      const hVpEl = isBarRuler ? rackRulerViewportRef.current : hScrollEl;
+      const vScrollEl = hScrollEl?.parentElement ?? null;
+      let scrolled = false;
+
+      if (hScrollEl && hVpEl) {
+        const hRect = hVpEl.getBoundingClientRect();
+        let dx = 0;
+        if (lastClientX > hRect.right - 26) {
+          dx = Math.min(30, 5 + (lastClientX - (hRect.right - 26)) * 0.45);
+        } else if (lastClientX < hRect.left + 26) {
+          dx = -Math.min(30, 5 + (hRect.left + 26 - lastClientX) * 0.45);
+        }
+        if (dx !== 0) {
+          const prev = hScrollEl.scrollLeft;
+          const next = Math.max(0, Math.min(hScrollEl.scrollWidth - hScrollEl.clientWidth, prev + dx));
+          if (next !== prev) {
+            hScrollEl.scrollLeft = next;
+            if (rackRulerViewportRef.current) {
+              rackRulerViewportRef.current.scrollLeft = next;
+            }
+            setRackScrollLeft(next);
+            scrolled = true;
+          }
+        }
+      }
+
+      if (!isBarRuler && vScrollEl) {
+        const vRect = vScrollEl.getBoundingClientRect();
+        let dy = 0;
+        if (lastClientY > vRect.bottom - 20) {
+          dy = Math.min(18, 4 + (lastClientY - (vRect.bottom - 20)) * 0.35);
+        } else if (lastClientY < vRect.top + 20) {
+          dy = -Math.min(18, 4 + (vRect.top + 20 - lastClientY) * 0.35);
+        }
+        if (dy !== 0) {
+          const prevY = vScrollEl.scrollTop;
+          const nextY = Math.max(0, Math.min(vScrollEl.scrollHeight - vScrollEl.clientHeight, prevY + dy));
+          if (nextY !== prevY) {
+            vScrollEl.scrollTop = nextY;
+            scrolled = true;
+          }
+        }
+      }
+
+      if (scrolled) {
+        updateSelectionFromDrag(lastClientX, lastClientY);
+        rafId = window.requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
     const onMove = (ev: PointerEvent) => {
-      const curX = Math.max(0, Math.min(rackContentWidth, ev.clientX - rect.left));
-      const curY = Math.max(0, Math.min(maxY, ev.clientY - rect.top));
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      const liveRect = contentEl.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(rackContentWidth, ev.clientX - liveRect.left));
+      const curY = Math.max(0, Math.min(maxY, ev.clientY - liveRect.top));
       if (!dragged && Math.hypot(curX - startX, isBarRuler ? 0 : curY - startY) > 4) {
         dragged = true;
       }
       if (!dragged) return;
       updateSelectionFromDrag(ev.clientX, ev.clientY);
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(tickAutoScroll);
+      }
     };
 
     const onUp = (ev: PointerEvent) => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
       setRackMarquee(null);
 
       if (!dragged) {
         // Plain click: clear selection and move playhead there
         setRackSelection(null);
-        const clickX = Math.max(0, Math.min(rackContentWidth, ev.clientX - rect.left));
+        const liveRect = contentEl.getBoundingClientRect();
+        const clickX = Math.max(0, Math.min(rackContentWidth, ev.clientX - liveRect.left));
         const clickBeat = clickX / rackPxPerBeat;
         const snapped = isBarRuler
           ? Math.floor(clickBeat / 4) * 4
@@ -863,6 +1079,7 @@ export default function App() {
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   // Rack mode keyboard shortcuts (Escape, Delete/Backspace, Ctrl/Cmd+C, V, D, Z)
@@ -1441,7 +1658,7 @@ export default function App() {
                     onClick={() => {
                       const base = rackZoomFit ? rackPxPerBeat : rackCustomPxPerBeat;
                       setRackZoomFit(false);
-                      setRackCustomPxPerBeat(Math.max(10, Math.round(base / 1.3)));
+                      setRackCustomPxPerBeat(stepRackZoom(base, 1 / 1.3));
                     }}
                     className="p-1 text-slate-300 hover:text-white cursor-pointer"
                   >
@@ -1468,7 +1685,7 @@ export default function App() {
                     onClick={() => {
                       const base = rackZoomFit ? rackPxPerBeat : rackCustomPxPerBeat;
                       setRackZoomFit(false);
-                      setRackCustomPxPerBeat(Math.min(112, Math.max(12, Math.round(base * 1.3))));
+                      setRackCustomPxPerBeat(stepRackZoom(base, 1.3));
                     }}
                     className="p-1 text-slate-300 hover:text-white cursor-pointer"
                   >
@@ -1515,8 +1732,9 @@ export default function App() {
                   {rackBars.map((barIdx) => {
                     const barLeft = barIdx * 4 * rackPxPerBeat;
                     const barWidth = 4 * rackPxPerBeat;
-                    const showLabel =
-                      rackPxPerBeat >= 14 || barIdx % 4 === 0;
+                    const labelStep =
+                      rackPxPerBeat >= 14 ? 1 : rackPxPerBeat >= 6 ? 4 : rackPxPerBeat >= 3 ? 8 : 16;
+                    const showLabel = barIdx % labelStep === 0;
                     const isExtendedEmpty = barIdx * 4 >= songEndBeats && songEndBeats > 0;
                     return (
                       <div
@@ -1712,9 +1930,7 @@ export default function App() {
                     e.preventDefault();
                     const base = rackZoomFit ? rackPxPerBeat : rackCustomPxPerBeat;
                     setRackZoomFit(false);
-                    setRackCustomPxPerBeat(
-                      Math.max(10, Math.min(112, Math.round(base * (e.deltaY < 0 ? 1.15 : 0.87))))
-                    );
+                    setRackCustomPxPerBeat(stepRackZoom(base, e.deltaY < 0 ? 1.15 : 0.87));
                   }
                 }}
                 className="flex-1 min-w-[200px] overflow-x-auto overflow-y-hidden studio-scroll"
@@ -1793,6 +2009,7 @@ export default function App() {
               editingChannel={editingChannel}
               onChangeChannel={setEditingChannel}
               playheadBeats={sequencer.getPlayheadBeats()}
+              isPlaying={transport.isPlaying}
               bpm={transport.bpm}
               arrangementBars={transport.arrangementBars}
               onAddBars={handleAddFourBars}
@@ -1991,7 +2208,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
-              confirmExportMidi(exportNameDraft);
+              void confirmExportMidi(exportNameDraft);
             }}
             className="w-full max-w-md bg-[#13161b] border border-white/15 rounded-lg shadow-2xl overflow-hidden"
           >
@@ -2032,6 +2249,13 @@ export default function App() {
                     .mid
                   </span>
                 </div>
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  {supportsSavePicker
+                    ? 'Clicking Save opens your system Save As dialog so you can choose the folder on disk.'
+                    : isCrossOriginFrame
+                    ? 'Browser security disables folder picking inside an embedded preview frame, so files save to your Downloads folder. Open the app in its own tab (or enable "Ask where to save" in browser settings) to pick a folder.'
+                    : 'Your browser will save this file using its configured download location.'}
+                </p>
               </div>
 
               <div className="flex items-center justify-between text-xs text-slate-400 font-mono-tabular pt-0.5">
@@ -2053,10 +2277,15 @@ export default function App() {
               </button>
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-xs font-semibold text-zinc-950 bg-amber-500 hover:bg-amber-400 cursor-pointer"
+                disabled={isSavingExport}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded text-xs font-semibold text-zinc-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                Save .MID
+                {isSavingExport
+                  ? 'Saving…'
+                  : supportsSavePicker
+                  ? 'Choose Location & Save…'
+                  : 'Save .MID'}
               </button>
             </div>
           </form>

@@ -33,6 +33,7 @@ interface PianoRollEditorProps {
   editingChannel: number;
   onChangeChannel: (channel: number) => void;
   playheadBeats: number;
+  isPlaying: boolean;
   bpm: number;
   arrangementBars: number;
   onAddBars: () => void;
@@ -67,6 +68,7 @@ export default function PianoRollEditor({
   editingChannel,
   onChangeChannel,
   playheadBeats,
+  isPlaying,
   arrangementBars,
   onAddBars,
   quantizeGrid,
@@ -93,6 +95,33 @@ export default function PianoRollEditor({
   const hScrollRef = useRef<HTMLDivElement | null>(null);
   const gridSurfaceRef = useRef<HTMLDivElement | null>(null);
   const velSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const prevPlayheadBeatsRef = useRef<number>(playheadBeats);
+
+  // Follow playhead horizontally when reaching the right edge, looping, or stopping
+  useEffect(() => {
+    const el = hScrollRef.current;
+    const prevBeats = prevPlayheadBeatsRef.current;
+    prevPlayheadBeatsRef.current = playheadBeats;
+    if (!el) return;
+
+    const viewW = el.clientWidth;
+    const maxScroll = Math.max(0, el.scrollWidth - viewW);
+    if (maxScroll <= 0) return;
+
+    const playheadX = playheadBeats * pxPerBeat;
+    const curLeft = el.scrollLeft;
+
+    if (isPlaying) {
+      if (playheadX > curLeft + viewW - 44 || playheadX < curLeft) {
+        el.scrollLeft = Math.min(
+          maxScroll,
+          Math.max(0, Math.round(playheadX - Math.min(80, viewW * 0.14)))
+        );
+      }
+    } else if (playheadBeats === 0 && prevBeats > 0 && curLeft > 0) {
+      el.scrollLeft = 0;
+    }
+  }, [isPlaying, playheadBeats, pxPerBeat]);
 
   // Clear selection when switching tracks
   useEffect(() => {
@@ -445,16 +474,23 @@ export default function PianoRollEditor({
       return;
     }
 
-    // Select mode: Marquee box
+    // Select mode: Marquee box with smooth edge auto-scroll past visible window
     const additive = e.shiftKey;
     const baseSelection = additive ? new Set(selectedIds) : new Set<string>();
     if (!additive) setSelectedIds(new Set());
 
     setMarquee({ x1: x, y1: y, x2: x, y2: y });
 
-    const onMove = (ev: PointerEvent) => {
-      const curX = Math.max(0, Math.min(contentWidth, ev.clientX - rect.left));
-      const curY = Math.max(0, Math.min(GRID_HEIGHT, ev.clientY - rect.top));
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
+    let rafId = 0;
+
+    const updateMarqueeAtPointer = (clientX: number, clientY: number) => {
+      const surface = gridSurfaceRef.current;
+      if (!surface) return;
+      const liveRect = surface.getBoundingClientRect();
+      const curX = Math.max(0, Math.min(contentWidth, clientX - liveRect.left));
+      const curY = Math.max(0, Math.min(GRID_HEIGHT, clientY - liveRect.top));
       setMarquee({ x1: x, y1: y, x2: curX, y2: curY });
 
       const minX = Math.min(x, curX);
@@ -476,14 +512,71 @@ export default function PianoRollEditor({
       setSelectedIds(next);
     };
 
+    const tickAutoScroll = () => {
+      rafId = 0;
+      const hEl = hScrollRef.current;
+      const vEl = vScrollRef.current;
+      let scrolled = false;
+
+      if (hEl) {
+        const hRect = hEl.getBoundingClientRect();
+        let dx = 0;
+        if (lastClientX > hRect.right - 24) {
+          dx = Math.min(28, 5 + (lastClientX - (hRect.right - 24)) * 0.4);
+        } else if (lastClientX < hRect.left + 24) {
+          dx = -Math.min(28, 5 + (hRect.left + 24 - lastClientX) * 0.4);
+        }
+        if (dx !== 0) {
+          const prev = hEl.scrollLeft;
+          hEl.scrollLeft = Math.max(0, Math.min(hEl.scrollWidth - hEl.clientWidth, prev + dx));
+          if (hEl.scrollLeft !== prev) scrolled = true;
+        }
+      }
+
+      if (vEl) {
+        const vRect = vEl.getBoundingClientRect();
+        let dy = 0;
+        if (lastClientY > vRect.bottom - 20) {
+          dy = Math.min(20, 4 + (lastClientY - (vRect.bottom - 20)) * 0.35);
+        } else if (lastClientY < vRect.top + 20) {
+          dy = -Math.min(20, 4 + (vRect.top + 20 - lastClientY) * 0.35);
+        }
+        if (dy !== 0) {
+          const prev = vEl.scrollTop;
+          vEl.scrollTop = Math.max(0, Math.min(vEl.scrollHeight - vEl.clientHeight, prev + dy));
+          if (vEl.scrollTop !== prev) {
+            if (pitchRulerRef.current) pitchRulerRef.current.scrollTop = vEl.scrollTop;
+            scrolled = true;
+          }
+        }
+      }
+
+      if (scrolled) {
+        updateMarqueeAtPointer(lastClientX, lastClientY);
+        rafId = window.requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      updateMarqueeAtPointer(ev.clientX, ev.clientY);
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
     const onUp = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       setMarquee(null);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   // Double-click empty grid in Select mode to insert a note quickly
@@ -710,7 +803,7 @@ export default function PianoRollEditor({
             <button
               type="button"
               aria-label="Zoom Out"
-              onClick={() => setPxPerBeat((z) => Math.max(40, Math.round(z / 1.25)))}
+              onClick={() => setPxPerBeat((z) => Math.max(18, Math.round(z / 1.25)))}
               className="p-1 text-slate-300 hover:text-white cursor-pointer"
             >
               <ZoomOut className="w-3.5 h-3.5" />
@@ -964,7 +1057,7 @@ export default function PianoRollEditor({
             if (e.ctrlKey || e.metaKey) {
               e.preventDefault();
               setPxPerBeat((z) =>
-                Math.max(40, Math.min(260, Math.round(z * (e.deltaY < 0 ? 1.12 : 0.89))))
+                Math.max(18, Math.min(260, Math.round(z * (e.deltaY < 0 ? 1.12 : 0.89))))
               );
             }
           }}
