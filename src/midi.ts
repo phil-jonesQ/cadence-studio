@@ -12,22 +12,58 @@ export interface NoteEventCallbacks {
   onDevicesChange?: (devices: MidiDeviceInfo[], supported: boolean, error?: string) => void;
 }
 
+export interface QwertyKeyMapping {
+  code: string;
+  offset: number;
+  label: string;
+  isBlack: boolean;
+}
+
 // Semitone offsets from C of the current base octave (default baseOctave = 4 -> C4 = MIDI 60)
-export const QWERTY_KEY_MAP: Record<string, { offset: number; label: string; isBlack: boolean }> = {
-  z: { offset: 0, label: 'Z', isBlack: false },
-  s: { offset: 1, label: 'S', isBlack: true },
-  x: { offset: 2, label: 'X', isBlack: false },
-  d: { offset: 3, label: 'D', isBlack: true },
-  c: { offset: 4, label: 'C', isBlack: false },
-  v: { offset: 5, label: 'V', isBlack: false },
-  g: { offset: 6, label: 'G', isBlack: true },
-  b: { offset: 7, label: 'B', isBlack: false },
-  h: { offset: 8, label: 'H', isBlack: true },
-  n: { offset: 9, label: 'N', isBlack: false },
-  j: { offset: 10, label: 'J', isBlack: true },
-  m: { offset: 11, label: 'M', isBlack: false },
-  ',': { offset: 12, label: ',', isBlack: false },
-};
+// Spans UK ISO bottom two rows from '\' (C) through Right Shift (G5) and '#' (G#5)
+export const QWERTY_KEY_MAP: QwertyKeyMapping[] = [
+  { code: 'IntlBackslash', offset: 0, label: '\\', isBlack: false },
+  { code: 'KeyA', offset: 1, label: 'A', isBlack: true },
+  { code: 'KeyZ', offset: 2, label: 'Z', isBlack: false },
+  { code: 'KeyS', offset: 3, label: 'S', isBlack: true },
+  { code: 'KeyX', offset: 4, label: 'X', isBlack: false },
+  { code: 'KeyC', offset: 5, label: 'C', isBlack: false },
+  { code: 'KeyF', offset: 6, label: 'F', isBlack: true },
+  { code: 'KeyV', offset: 7, label: 'V', isBlack: false },
+  { code: 'KeyG', offset: 8, label: 'G', isBlack: true },
+  { code: 'KeyB', offset: 9, label: 'B', isBlack: false },
+  { code: 'KeyH', offset: 10, label: 'H', isBlack: true },
+  { code: 'KeyN', offset: 11, label: 'N', isBlack: false },
+  { code: 'KeyM', offset: 12, label: 'M', isBlack: false },
+  { code: 'KeyK', offset: 13, label: 'K', isBlack: true },
+  { code: 'Comma', offset: 14, label: ',', isBlack: false },
+  { code: 'KeyL', offset: 15, label: 'L', isBlack: true },
+  { code: 'Period', offset: 16, label: '.', isBlack: false },
+  { code: 'Slash', offset: 17, label: '/', isBlack: false },
+  { code: 'Quote', offset: 18, label: "'", isBlack: true },
+  { code: 'ShiftRight', offset: 19, label: 'R⇧', isBlack: false },
+  { code: 'Backslash', offset: 20, label: '#', isBlack: true },
+];
+
+const QWERTY_BY_CODE = new Map<string, QwertyKeyMapping>(
+  QWERTY_KEY_MAP.map((item) => [item.code, item])
+);
+
+function resolveQwertyMapping(e: KeyboardEvent): QwertyKeyMapping | undefined {
+  if (e.key === '#' || e.key === '~') {
+    return QWERTY_BY_CODE.get('Backslash');
+  }
+  if (e.code === 'IntlBackslash') {
+    return QWERTY_BY_CODE.get('IntlBackslash');
+  }
+  if (e.code === 'Backslash') {
+    // On US ANSI keyboards '\' shares Backslash code; on UK ISO '#' uses Backslash code
+    return e.key === '\\'
+      ? QWERTY_BY_CODE.get('IntlBackslash')
+      : QWERTY_BY_CODE.get('Backslash');
+  }
+  return QWERTY_BY_CODE.get(e.code);
+}
 
 export class MidiInputManager {
   private midiAccess: MIDIAccess | null = null;
@@ -159,37 +195,35 @@ export class MidiInputManager {
       }
     }
 
-    if (e.key === '[') {
+    if (e.key === '[' || e.code === 'BracketLeft') {
       e.preventDefault();
       this.setBaseOctave(this.baseOctave - 1);
       return;
     }
-    if (e.key === ']') {
+    if (e.key === ']' || e.code === 'BracketRight') {
       e.preventDefault();
       this.setBaseOctave(this.baseOctave + 1);
       return;
     }
 
-    const key = e.key.toLowerCase();
-    const mapping = QWERTY_KEY_MAP[key];
+    const mapping = resolveQwertyMapping(e);
     if (!mapping) return;
 
     e.preventDefault();
-    if (this.activeQwertyNotes.has(key)) return;
+    if (this.activeQwertyNotes.has(e.code)) return;
 
     const midiNote = (this.baseOctave + 1) * 12 + mapping.offset;
     if (midiNote < 0 || midiNote > 127) return;
 
-    this.activeQwertyNotes.set(key, midiNote);
+    this.activeQwertyNotes.set(e.code, midiNote);
     this.callbacks.onNoteOn(midiNote, this.qwertyVelocity, 'qwerty');
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
-    const key = e.key.toLowerCase();
-    const midiNote = this.activeQwertyNotes.get(key);
+    const midiNote = this.activeQwertyNotes.get(e.code);
     if (midiNote === undefined) return;
 
-    this.activeQwertyNotes.delete(key);
+    this.activeQwertyNotes.delete(e.code);
     this.callbacks.onNoteOff(midiNote, 'qwerty');
   }
 

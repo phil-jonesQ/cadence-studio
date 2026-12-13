@@ -26,7 +26,7 @@ export interface TrackState {
   notes: SequencerNote[];
 }
 
-export type QuantizeGrid = 'off' | '1/4' | '1/8' | '1/16';
+export type QuantizeGrid = 'off' | '1/4' | '1/8' | '1/16' | '1/32';
 
 export interface TransportSnapshot {
   isPlaying: boolean;
@@ -98,6 +98,11 @@ export class SixteenTrackSequencer {
   private activeLiveNotes = new Map<number, number>(); // midiNote -> refCount
   private pendingRecordedNotes = new Map<number, PendingRecordedNote>();
   private activeVisualTimeouts: number[] = [];
+  private recordedInPass = false;
+  private playRequestToken = 0;
+
+  private undoStack: Array<SequencerNote[][]> = [];
+  private redoStack: Array<SequencerNote[][]> = [];
 
   private listeners = new Set<() => void>();
   private visualListeners = new Set<() => void>();
@@ -196,6 +201,267 @@ export class SixteenTrackSequencer {
     return this.getReferenceDurationSec() * (this.referenceBpm / this.bpm);
   }
 
+  public getReferenceBpm(): number {
+    return this.referenceBpm;
+  }
+
+  public beatsToRefSec(beats: number): number {
+    return (beats * 60) / this.referenceBpm;
+  }
+
+  public refSecToBeats(sec: number): number {
+    return (sec * this.referenceBpm) / 60;
+  }
+
+  private getLivePlayheadSec(): number {
+    if (!this.isPlaying) return this.playheadSec;
+    const elapsed = Math.max(0, Math.min(0.1, (performance.now() - this.lastTickPerformanceMs) / 1000));
+    return this.playheadSec + elapsed;
+  }
+
+  public getPlayheadBeats(): number {
+    return (this.playheadSec * this.bpm) / 60;
+  }
+
+  public seekBeats(beats: number): void {
+    this.seek((Math.max(0, beats) * 60) / this.bpm);
+  }
+
+  private captureNotesSnapshot(): SequencerNote[][] {
+    return this.tracks.map((t) => t.notes.map((n) => ({ ...n })));
+  }
+
+  public pushUndoSnapshot(): void {
+    this.undoStack.push(this.captureNotesSnapshot());
+    if (this.undoStack.length > 40) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+  }
+
+  public canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  public canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  public undo(): boolean {
+    const prev = this.undoStack.pop();
+    if (!prev) return false;
+    this.redoStack.push(this.captureNotesSnapshot());
+    for (let i = 0; i < this.tracks.length; i++) {
+      this.tracks[i].notes = prev[i] ? prev[i].map((n) => ({ ...n })) : [];
+    }
+    this.scheduledNoteIds.clear();
+    this.emit();
+    return true;
+  }
+
+  public redo(): boolean {
+    const next = this.redoStack.pop();
+    if (!next) return false;
+    this.undoStack.push(this.captureNotesSnapshot());
+    for (let i = 0; i < this.tracks.length; i++) {
+      this.tracks[i].notes = next[i] ? next[i].map((n) => ({ ...n })) : [];
+    }
+    this.scheduledNoteIds.clear();
+    this.emit();
+    return true;
+  }
+
+  public auditionNote(channel: number, note: number, velocity = 100, durationMs = 170): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    const ctx = this.audio.ensureContext();
+    const inst = getInstrumentById(track.instrumentId);
+    const start = ctx.currentTime;
+    this.audio.noteOn(channel, note, velocity, inst, start);
+    this.audio.noteOff(channel, note, start + durationMs / 1000);
+  }
+
+  public addNote(
+    channel: number,
+    note: number,
+    velocity: number,
+    startBeats: number,
+    durationBeats: number
+  ): string | null {
+    const track = this.tracks[channel];
+    if (!track) return null;
+    this.pushUndoSnapshot();
+    const id = nextNoteId();
+    const nextNotes = [
+      ...track.notes,
+      {
+        id,
+        note: Math.max(0, Math.min(127, Math.round(note))),
+        velocity: Math.max(1, Math.min(127, Math.round(velocity))),
+        startTime: Math.max(0, this.beatsToRefSec(startBeats)),
+        duration: Math.max(0.03, this.beatsToRefSec(durationBeats)),
+        channel,
+      },
+    ];
+    nextNotes.sort((a, b) => a.startTime - b.startTime);
+    track.notes = nextNotes;
+    this.emit();
+    return id;
+  }
+
+  public updateNotes(
+    channel: number,
+    updates: Array<{
+      id: string;
+      note?: number;
+      startTime?: number;
+      duration?: number;
+      velocity?: number;
+    }>,
+    recordUndo = false
+  ): void {
+    const track = this.tracks[channel];
+    if (!track || updates.length === 0) return;
+    if (recordUndo) {
+      this.pushUndoSnapshot();
+    }
+    const byId = new Map(updates.map((u) => [u.id, u]));
+    const nextNotes = track.notes.map((n) => {
+      const u = byId.get(n.id);
+      if (!u) return n;
+      return {
+        ...n,
+        note: u.note !== undefined ? Math.max(0, Math.min(127, Math.round(u.note))) : n.note,
+        startTime: u.startTime !== undefined ? Math.max(0, u.startTime) : n.startTime,
+        duration: u.duration !== undefined ? Math.max(0.03, u.duration) : n.duration,
+        velocity: u.velocity !== undefined ? Math.max(1, Math.min(127, Math.round(u.velocity))) : n.velocity,
+      };
+    });
+    nextNotes.sort((a, b) => a.startTime - b.startTime);
+    track.notes = nextNotes;
+    this.emit();
+  }
+
+  public deleteNotes(channel: number, ids: Set<string>): void {
+    const track = this.tracks[channel];
+    if (!track || ids.size === 0) return;
+    const before = track.notes.length;
+    const filtered = track.notes.filter((n) => !ids.has(n.id));
+    if (filtered.length === before) return;
+    this.pushUndoSnapshot();
+    track.notes = filtered;
+    this.emit();
+  }
+
+  public insertNotes(
+    channel: number,
+    items: Array<{ note: number; velocity: number; startTime: number; duration: number }>
+  ): string[] {
+    const track = this.tracks[channel];
+    if (!track || items.length === 0) return [];
+    this.pushUndoSnapshot();
+    const createdIds: string[] = [];
+    const added: SequencerNote[] = [];
+    for (const item of items) {
+      const id = nextNoteId();
+      createdIds.push(id);
+      added.push({
+        id,
+        note: Math.max(0, Math.min(127, Math.round(item.note))),
+        velocity: Math.max(1, Math.min(127, Math.round(item.velocity))),
+        startTime: Math.max(0, item.startTime),
+        duration: Math.max(0.03, item.duration),
+        channel,
+      });
+    }
+    const nextNotes = [...track.notes, ...added];
+    nextNotes.sort((a, b) => a.startTime - b.startTime);
+    track.notes = nextNotes;
+    this.emit();
+    return createdIds;
+  }
+
+  public quantizeNotes(
+    channel: number,
+    ids: Set<string> | null,
+    grid: '1/4' | '1/8' | '1/16' | '1/32'
+  ): number {
+    const track = this.tracks[channel];
+    if (!track || track.notes.length === 0) return 0;
+    const denom = grid === '1/4' ? 1 : grid === '1/8' ? 2 : grid === '1/16' ? 4 : 8;
+    const stepBeats = 1 / denom;
+    let movedCount = 0;
+
+    const nextNotes = track.notes.map((n) => {
+      if (ids && ids.size > 0 && !ids.has(n.id)) return n;
+      const startB = this.refSecToBeats(n.startTime);
+      const snappedStart = Math.max(0, Math.round(startB / stepBeats) * stepBeats);
+      const newStartTime = this.beatsToRefSec(snappedStart);
+      if (Math.abs(newStartTime - n.startTime) > 0.0005) {
+        movedCount++;
+        return {
+          ...n,
+          startTime: newStartTime,
+          duration: Math.max(0.03, n.duration),
+        };
+      }
+      return n;
+    });
+
+    if (movedCount === 0) return 0;
+
+    this.pushUndoSnapshot();
+    nextNotes.sort((a, b) => a.startTime - b.startTime);
+    track.notes = nextNotes;
+    if (this.isPlaying) {
+      this.scheduledNoteIds.clear();
+    }
+    this.emit();
+    return movedCount;
+  }
+
+  public trimLeadingSilence(channel: number): void {
+    const track = this.tracks[channel];
+    if (!track || track.notes.length === 0) return;
+    const minStart = track.notes.reduce((min, n) => Math.min(min, n.startTime), Infinity);
+    if (!Number.isFinite(minStart) || minStart <= 0.001) return;
+    this.pushUndoSnapshot();
+    track.notes = track.notes.map((n) => ({
+      ...n,
+      startTime: Math.max(0, n.startTime - minStart),
+    }));
+    this.emit();
+  }
+
+  public trimTrackToRange(
+    channel: number,
+    startBeats: number,
+    endBeats: number,
+    shiftToStart = true
+  ): void {
+    const track = this.tracks[channel];
+    if (!track || track.notes.length === 0) return;
+    const minSec = Math.max(0, this.beatsToRefSec(Math.min(startBeats, endBeats)));
+    const maxSec = Math.max(minSec + 0.05, this.beatsToRefSec(Math.max(startBeats, endBeats)));
+    this.pushUndoSnapshot();
+    const trimmed: SequencerNote[] = [];
+    for (const n of track.notes) {
+      const noteEnd = n.startTime + n.duration;
+      if (noteEnd <= minSec || n.startTime >= maxSec) continue;
+      const clampedStart = Math.max(minSec, n.startTime);
+      const clampedEnd = Math.min(maxSec, noteEnd);
+      const dur = clampedEnd - clampedStart;
+      if (dur < 0.02) continue;
+      trimmed.push({
+        ...n,
+        startTime: shiftToStart ? clampedStart - minSec : clampedStart,
+        duration: dur,
+      });
+    }
+    track.notes = trimmed;
+    this.emit();
+  }
+
   public setBpm(nextBpm: number): void {
     const clamped = Math.max(40, Math.min(240, Math.round(nextBpm)));
     if (clamped === this.bpm) return;
@@ -220,6 +486,17 @@ export class SixteenTrackSequencer {
 
   public setQuantize(quantize: QuantizeGrid): void {
     this.quantize = quantize;
+    this.emit();
+  }
+
+  public setTrackName(channel: number, name: string): void {
+    const track = this.tracks[channel];
+    if (!track) return;
+    const trimmed = name.trim().slice(0, 28);
+    const fallback = channel === 9 ? 'Drums' : `Track ${channel + 1}`;
+    const nextName = trimmed || fallback;
+    if (track.name === nextName) return;
+    track.name = nextName;
     this.emit();
   }
 
@@ -283,12 +560,19 @@ export class SixteenTrackSequencer {
   public clearTrack(channel: number): void {
     const track = this.tracks[channel];
     if (!track) return;
+    if (track.notes.length > 0) {
+      this.pushUndoSnapshot();
+    }
     track.notes = [];
     this.emit();
   }
 
   public clearAllTracks(): void {
     this.stop();
+    const hasAnyNotes = this.tracks.some((t) => t.notes.length > 0);
+    if (hasAnyNotes) {
+      this.pushUndoSnapshot();
+    }
     for (const track of this.tracks) {
       track.notes = [];
       track.name = track.channel === 9 ? 'Drums' : `Track ${track.channel + 1}`;
@@ -316,7 +600,7 @@ export class SixteenTrackSequencer {
       this.pendingRecordedNotes.set(note, {
         note,
         velocity,
-        startSec: this.playheadSec,
+        startSec: this.getLivePlayheadSec(),
       });
     }
   }
@@ -338,7 +622,12 @@ export class SixteenTrackSequencer {
       const pending = this.pendingRecordedNotes.get(note);
       if (pending) {
         this.pendingRecordedNotes.delete(note);
-        this.commitRecordedNote(pending.note, pending.velocity, pending.startSec, this.playheadSec);
+        this.commitRecordedNote(
+          pending.note,
+          pending.velocity,
+          pending.startSec,
+          this.getLivePlayheadSec()
+        );
       }
     }
   }
@@ -349,27 +638,44 @@ export class SixteenTrackSequencer {
     rawStartSec: number,
     rawEndSec: number
   ): void {
+    if (!this.recordedInPass) {
+      this.pushUndoSnapshot();
+      this.recordedInPass = true;
+    }
+
     const toRefScale = this.bpm / this.referenceBpm;
-    let startSec = rawStartSec;
-    let durationSec = Math.max(0.06, rawEndSec - rawStartSec);
+    let startSec = Math.max(0, rawStartSec);
+    const durationSec = Math.max(0.06, rawEndSec - rawStartSec);
 
     if (this.quantize !== 'off') {
-      const denom = this.quantize === '1/4' ? 1 : this.quantize === '1/8' ? 2 : 4;
+      const denom =
+        this.quantize === '1/4'
+          ? 1
+          : this.quantize === '1/8'
+          ? 2
+          : this.quantize === '1/16'
+          ? 4
+          : 8;
       const stepSec = 60 / this.bpm / denom;
-      startSec = Math.round(rawStartSec / stepSec) * stepSec;
-      durationSec = Math.max(stepSec * 0.85, Math.round(durationSec / stepSec) * stepSec);
+      startSec = Math.max(0, Math.round(rawStartSec / stepSec) * stepSec);
     }
 
     for (const track of this.getArmedTracks()) {
-      track.notes.push({
-        id: nextNoteId(),
-        note,
-        velocity,
-        startTime: startSec * toRefScale,
-        duration: durationSec * toRefScale,
-        channel: track.channel,
-      });
-      track.notes.sort((a, b) => a.startTime - b.startTime);
+      const id = nextNoteId();
+      this.scheduledNoteIds.add(id);
+      const nextNotes = [
+        ...track.notes,
+        {
+          id,
+          note,
+          velocity,
+          startTime: startSec * toRefScale,
+          duration: durationSec * toRefScale,
+          channel: track.channel,
+        },
+      ];
+      nextNotes.sort((a, b) => a.startTime - b.startTime);
+      track.notes = nextNotes;
     }
     this.emit();
   }
@@ -378,13 +684,27 @@ export class SixteenTrackSequencer {
     this.audio.ensureContext();
     if (this.isPlaying) return;
 
-    // Preload instruments for any non-empty tracks
-    for (const track of this.tracks) {
-      if (track.notes.length > 0 || track.armed) {
-        void this.audio.preloadInstrument(getInstrumentById(track.instrumentId));
-      }
+    const token = ++this.playRequestToken;
+    const targets = this.tracks
+      .filter((t) => t.notes.length > 0 || t.armed)
+      .map((t) => ({
+        instrument: getInstrumentById(t.instrumentId),
+        notes: Array.from(new Set(t.notes.map((n) => n.note))),
+      }));
+
+    if (targets.length === 0 || this.audio.hasAllNotesDecoded(targets)) {
+      this.startPlaybackLoop();
+      return;
     }
 
+    void this.audio.prepareTracksForPlayback(targets, 1500).then(() => {
+      if (this.playRequestToken === token && !this.isPlaying) {
+        this.startPlaybackLoop();
+      }
+    });
+  }
+
+  private startPlaybackLoop(): void {
     this.isPlaying = true;
     this.lastTickPerformanceMs = performance.now();
     this.lastScheduledSongSec = Math.max(0, this.playheadSec - 0.005);
@@ -400,7 +720,15 @@ export class SixteenTrackSequencer {
   }
 
   public pause(): void {
-    if (!this.isPlaying) return;
+    this.playRequestToken++;
+    if (!this.isPlaying) {
+      if (this.isRecording) {
+        this.isRecording = false;
+        this.recordedInPass = false;
+        this.emit();
+      }
+      return;
+    }
     this.flushPendingRecordedNotes();
     this.isPlaying = false;
     this.isRecording = false;
@@ -413,6 +741,7 @@ export class SixteenTrackSequencer {
   }
 
   public stop(): void {
+    this.playRequestToken++;
     this.flushPendingRecordedNotes();
     this.isPlaying = false;
     this.isRecording = false;
@@ -432,9 +761,11 @@ export class SixteenTrackSequencer {
     if (this.isRecording) {
       this.flushPendingRecordedNotes();
       this.isRecording = false;
+      this.recordedInPass = false;
       this.emit();
       return;
     }
+    this.recordedInPass = false;
     this.isRecording = true;
     if (!this.isPlaying) {
       this.play();
@@ -444,8 +775,10 @@ export class SixteenTrackSequencer {
   }
 
   public seek(targetSec: number): void {
-    const maxDur = Math.max(0, this.getTotalDurationSec());
-    const clamped = Math.max(0, Math.min(maxDur, targetSec));
+    const maxSong = Math.max(0, this.getTotalDurationSec());
+    const maxEditable = Math.max(maxSong, (60 / this.bpm) * 256);
+    const upperBound = this.isPlaying ? maxSong : maxEditable;
+    const clamped = Math.max(0, Math.min(upperBound, targetSec));
     const wasPlaying = this.isPlaying;
     if (wasPlaying) {
       this.audio.panic();
@@ -463,10 +796,12 @@ export class SixteenTrackSequencer {
   }
 
   private flushPendingRecordedNotes(): void {
+    const endSec = this.getLivePlayheadSec();
     for (const [, pending] of this.pendingRecordedNotes) {
-      this.commitRecordedNote(pending.note, pending.velocity, pending.startSec, this.playheadSec);
+      this.commitRecordedNote(pending.note, pending.velocity, pending.startSec, endSec);
     }
     this.pendingRecordedNotes.clear();
+    this.recordedInPass = false;
   }
 
   private stopSchedulerTimer(): void {

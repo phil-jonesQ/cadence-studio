@@ -26,8 +26,8 @@ export const GM_INSTRUMENTS: InstrumentPreset[] = [
     program: 0,
     category: 'Piano',
     soundfontSlug: 'acoustic_grand_piano',
-    adsr: { attack: 0.005, decay: 0.35, sustain: 0.55, release: 0.32 },
-    synth: { type: 'triangle', detuneCents: 4, filterHz: 3200 },
+    adsr: { attack: 0.004, decay: 0.28, sustain: 0.24, release: 0.32 },
+    synth: { type: 'triangle', detuneCents: 5, filterHz: 3400 },
   },
   {
     id: 'electric_piano_1',
@@ -231,6 +231,7 @@ export class LowLatencyAudioEngine {
   // Decoded AudioBuffer cache: `${slug}:${noteName}` -> AudioBuffer
   private decodedBuffers = new Map<string, AudioBuffer>();
   private decodedGains = new Map<string, number>();
+  private decodingPromises = new Map<string, Promise<AudioBuffer | null>>();
   private loadingPromises = new Map<string, Promise<SoundFontStatus>>();
   private instrumentStatus = new Map<string, SoundFontStatus>();
   private statusListeners = new Set<() => void>();
@@ -426,12 +427,77 @@ export class LowLatencyAudioEngine {
     return map;
   }
 
+  public hasAllNotesDecoded(
+    targets: Array<{ instrument: InstrumentPreset; notes: number[] }>
+  ): boolean {
+    if (!this.ctx) return false;
+    for (const target of targets) {
+      if (target.instrument.isDrum) continue;
+      if (this.getInstrumentStatus(target.instrument.id) === 'fallback') continue;
+      if (!this.rawSoundfonts.has(target.instrument.soundfontSlug)) return false;
+      for (const midi of target.notes) {
+        const flatName = midiToNoteName(midi, true);
+        if (!this.decodedBuffers.has(`${target.instrument.soundfontSlug}:${flatName}`)) {
+          const noteMap = this.rawSoundfonts.get(target.instrument.soundfontSlug);
+          if (noteMap?.has(flatName)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  public async prepareTracksForPlayback(
+    targets: Array<{ instrument: InstrumentPreset; notes: number[] }>,
+    timeoutMs = 1500
+  ): Promise<void> {
+    this.ensureContext();
+    const uniqueInsts = new Map<string, InstrumentPreset>();
+    for (const t of targets) {
+      if (!t.instrument.isDrum) {
+        uniqueInsts.set(t.instrument.id, t.instrument);
+      }
+    }
+
+    const work = (async () => {
+      await Promise.all(
+        Array.from(uniqueInsts.values()).map((inst) => this.preloadInstrument(inst))
+      );
+
+      const decodeJobs: Promise<AudioBuffer | null>[] = [];
+      const seen = new Set<string>();
+      for (const t of targets) {
+        if (t.instrument.isDrum) continue;
+        const slug = t.instrument.soundfontSlug;
+        for (const midi of t.notes) {
+          const flatName = midiToNoteName(midi, true);
+          const key = `${slug}:${flatName}`;
+          if (!seen.has(key) && !this.decodedBuffers.has(key)) {
+            seen.add(key);
+            decodeJobs.push(this.decodeNoteBuffer(slug, flatName));
+          }
+        }
+      }
+      if (decodeJobs.length > 0) {
+        await Promise.all(decodeJobs);
+      }
+    })();
+
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs)),
+    ]);
+  }
+
   private async predecodeCoreRange(slug: string, noteMap: Map<string, string>): Promise<void> {
+    const jobs: Promise<AudioBuffer | null>[] = [];
     for (let midi = 48; midi <= 84; midi++) {
       const name = midiToNoteName(midi, true);
       if (noteMap.has(name) && !this.decodedBuffers.has(`${slug}:${name}`)) {
-        await this.decodeNoteBuffer(slug, name);
+        jobs.push(this.decodeNoteBuffer(slug, name));
       }
+    }
+    if (jobs.length > 0) {
+      await Promise.all(jobs);
     }
   }
 
@@ -440,26 +506,36 @@ export class LowLatencyAudioEngine {
     const cached = this.decodedBuffers.get(cacheKey);
     if (cached) return cached;
 
+    const pending = this.decodingPromises.get(cacheKey);
+    if (pending) return pending;
+
     const noteMap = this.rawSoundfonts.get(slug);
     const dataUri = noteMap?.get(noteName);
     if (!dataUri || !this.ctx) return null;
 
-    try {
-      const commaIdx = dataUri.indexOf(',');
-      if (commaIdx === -1) return null;
-      const base64 = dataUri.slice(commaIdx + 1);
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
+    const promise = (async (): Promise<AudioBuffer | null> => {
+      try {
+        const commaIdx = dataUri.indexOf(',');
+        if (commaIdx === -1) return null;
+        const base64 = dataUri.slice(commaIdx + 1);
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const buffer = await this.ctx!.decodeAudioData(bytes.buffer.slice(0));
+        this.decodedBuffers.set(cacheKey, buffer);
+        this.decodedGains.set(cacheKey, this.computeSampleMakeupGain(buffer));
+        return buffer;
+      } catch {
+        return null;
+      } finally {
+        this.decodingPromises.delete(cacheKey);
       }
-      const buffer = await this.ctx.decodeAudioData(bytes.buffer.slice(0));
-      this.decodedBuffers.set(cacheKey, buffer);
-      this.decodedGains.set(cacheKey, this.computeSampleMakeupGain(buffer));
-      return buffer;
-    } catch {
-      return null;
-    }
+    })();
+
+    this.decodingPromises.set(cacheKey, promise);
+    return promise;
   }
 
   private computeSampleMakeupGain(buffer: AudioBuffer): number {

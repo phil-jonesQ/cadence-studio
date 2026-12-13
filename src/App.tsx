@@ -29,6 +29,10 @@ import {
   TransportSnapshot,
   getInstrumentById,
 } from './sequencer';
+import PianoRollEditor from './PianoRollEditor';
+import { version as appVersion } from '../package.json';
+
+type WorkspaceView = 'rack' | 'split' | 'editor';
 
 const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11]);
 
@@ -149,6 +153,55 @@ function TrackTimelineCanvas({
   );
 }
 
+interface TrackNameInputProps {
+  channel: number;
+  value: string;
+  onCommit: (nextName: string) => void;
+}
+
+function TrackNameInput({ channel, value, onCommit }: TrackNameInputProps) {
+  const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(value);
+    }
+  }, [value, focused]);
+
+  return (
+    <input
+      type="text"
+      aria-label={`Track ${channel + 1} Name`}
+      title={`${value} (click to rename)`}
+      maxLength={28}
+      value={focused ? draft : value}
+      onFocus={(e) => {
+        setDraft(value);
+        setFocused(true);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        onCommit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setDraft(value);
+          setFocused(false);
+          e.currentTarget.blur();
+        }
+      }}
+      className="min-w-0 w-full bg-transparent hover:bg-white/[0.04] focus:bg-[#0a0c0f] border border-transparent hover:border-white/10 focus:border-amber-500/70 rounded px-1.5 py-0.5 text-xs font-medium text-slate-200 focus:text-white focus:outline-none truncate select-text cursor-text transition-colors"
+    />
+  );
+}
+
 export default function App() {
   const audioRef = useRef<LowLatencyAudioEngine | null>(null);
   const sequencerRef = useRef<SixteenTrackSequencer | null>(null);
@@ -180,6 +233,8 @@ export default function App() {
   const [sfTick, setSfTick] = useState<number>(0);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('rack');
+  const [editingChannel, setEditingChannel] = useState<number>(0);
 
   const showNotice = useCallback((msg: string) => {
     setNoticeText(msg);
@@ -320,14 +375,17 @@ export default function App() {
     return buildPianoKeys(startMidi, endMidi);
   }, [baseOctave]);
 
+  const showQwertyLabels = midiDevices.length === 0;
+
   const qwertyHintByMidi = useMemo(() => {
     const map = new Map<number, string>();
-    for (const entry of Object.values(QWERTY_KEY_MAP)) {
+    if (!showQwertyLabels) return map;
+    for (const entry of QWERTY_KEY_MAP) {
       const midi = (baseOctave + 1) * 12 + entry.offset;
       map.set(midi, entry.label);
     }
     return map;
-  }, [baseOctave]);
+  }, [baseOctave, showQwertyLabels]);
 
   const handlePianoPointerDown = (midi: number, e: React.PointerEvent) => {
     e.preventDefault();
@@ -443,9 +501,14 @@ export default function App() {
 
       {/* Top Studio Bar (3-zone contract) */}
       <header className="h-14 shrink-0 border-b border-white/[0.08] bg-[#111419] px-4 flex items-center justify-between gap-4">
-        {/* Zone 1: Wordmark */}
-        <div className="font-display text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-          Cadence Studio
+        {/* Zone 1: Wordmark & Version */}
+        <div className="flex items-baseline gap-2 whitespace-nowrap shrink-0">
+          <span className="font-display text-base font-bold tracking-tight text-white">
+            Cadence Studio
+          </span>
+          <span className="font-mono-tabular text-[11px] font-medium text-slate-400">
+            v{appVersion}
+          </span>
         </div>
 
         {/* Zone 2: Hardware MIDI + Master Output */}
@@ -680,11 +743,16 @@ export default function App() {
           <div className="flex items-center gap-1.5">
             <span className="text-xs text-slate-400">Quantize</span>
             <div className="flex items-center bg-[#0a0c0f] border border-white/10 rounded p-0.5">
-              {(['off', '1/4', '1/8', '1/16'] as QuantizeGrid[]).map((q) => (
+              {(['off', '1/4', '1/8', '1/16', '1/32'] as QuantizeGrid[]).map((q) => (
                 <button
                   key={q}
                   type="button"
                   onClick={() => sequencer.setQuantize(q)}
+                  title={
+                    q === 'off'
+                      ? 'Disable live recording quantize and snap'
+                      : `Set recording quantize & snap grid to ${q}`
+                  }
                   className={`px-2 py-1 text-xs font-mono-tabular rounded-xs transition-colors cursor-pointer ${
                     transport.quantize === q
                       ? 'bg-[#232934] text-amber-300 font-medium'
@@ -695,17 +763,45 @@ export default function App() {
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              disabled={
+                transport.quantize === 'off' ||
+                (tracks[workspaceView === 'rack' ? primaryArmedTrack.channel : editingChannel]?.notes.length ?? 0) === 0
+              }
+              onClick={() => {
+                if (transport.quantize === 'off') return;
+                const targetCh =
+                  workspaceView === 'rack' ? primaryArmedTrack.channel : editingChannel;
+                const targetTrack = tracks[targetCh];
+                if (!targetTrack) return;
+                const moved = sequencer.quantizeNotes(targetCh, null, transport.quantize);
+                if (moved > 0) {
+                  showNotice(
+                    `Quantized ${moved} note${moved === 1 ? '' : 's'} on ${targetTrack.name} to ${transport.quantize} grid.`
+                  );
+                } else {
+                  showNotice(
+                    `${targetTrack.name} notes are already aligned to ${transport.quantize} grid.`
+                  );
+                }
+              }}
+              title="Apply selected quantize grid to active track notes"
+              className="px-2 py-1 text-xs font-medium bg-[#181c23] hover:bg-[#222833] border border-white/10 rounded text-slate-200 disabled:opacity-35 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Apply
+            </button>
           </div>
 
           <div className="flex items-center gap-2 min-w-0">
-            <label htmlFor="active-inst-select" className="text-xs text-slate-400 whitespace-nowrap">
-              Track {primaryArmedTrack.channel + 1} Voice
+            <label htmlFor="active-inst-select" className="text-xs text-slate-400 whitespace-nowrap max-w-[140px] truncate">
+              {primaryArmedTrack.name} Voice
             </label>
             <select
               id="active-inst-select"
               value={primaryArmedTrack.instrumentId}
               onChange={(e) => sequencer.setTrackInstrument(primaryArmedTrack.channel, e.target.value)}
-              className="bg-[#181c23] border border-white/10 rounded px-2 py-1.5 text-xs text-white focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 cursor-pointer max-w-[190px] truncate"
+              className="bg-[#181c23] border border-white/10 rounded px-2 py-1.5 text-xs text-white focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 cursor-pointer max-w-[180px] truncate"
             >
               {GM_INSTRUMENTS.map((inst) => (
                 <option key={inst.id} value={inst.id}>
@@ -716,6 +812,28 @@ export default function App() {
             <span className="text-xs text-slate-400 whitespace-nowrap hidden xl:inline">
               {sfStatusText}
             </span>
+          </div>
+
+          <div className="flex items-center bg-[#0a0c0f] border border-white/10 rounded p-0.5">
+            {(['rack', 'split', 'editor'] as WorkspaceView[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => {
+                  if (mode !== 'rack' && workspaceView === 'rack') {
+                    setEditingChannel(primaryArmedTrack.channel);
+                  }
+                  setWorkspaceView(mode);
+                }}
+                className={`px-2 py-1 text-xs rounded-xs capitalize transition-colors cursor-pointer ${
+                  workspaceView === mode
+                    ? 'bg-[#232934] text-amber-300 font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {mode === 'editor' ? 'Piano Roll' : mode}
+              </button>
+            ))}
           </div>
         </div>
       </section>
@@ -734,166 +852,208 @@ export default function App() {
         </div>
       )}
 
-      {/* 16-Track Sequencer Channel Rack */}
-      <main className="flex-1 min-h-0 overflow-y-auto studio-scroll px-4 py-3">
-        <div className="border border-white/[0.08] rounded-md bg-[#111419] overflow-hidden">
-          {/* Rack Column Header */}
-          <div className="grid grid-cols-[34px_minmax(112px,144px)_minmax(145px,188px)_76px_minmax(72px,96px)_minmax(120px,1fr)_52px_48px] items-center gap-2.5 px-3 py-2 bg-[#161a21] border-b border-white/[0.08] text-xs font-medium text-slate-400">
-            <span>Ch</span>
-            <span>Track &amp; Input</span>
-            <span>SoundFont Instrument</span>
-            <span>Mix</span>
-            <span>Level</span>
-            <span>Timeline Events</span>
-            <span className="text-right">Notes</span>
-            <span className="text-right">
-              <button
-                type="button"
-                onClick={() => sequencer.clearAllTracks()}
-                className="text-slate-400 hover:text-red-400 transition-colors cursor-pointer"
-                title="Clear all 16 tracks"
-              >
-                Reset
-              </button>
-            </span>
-          </div>
-
-          {/* 16 Channel Rows */}
-          <div className="divide-y divide-white/[0.05]">
-            {tracks.map((track) => {
-              const anySolo = tracks.some((t) => t.solo);
-              const isAudible = !track.muted && (!anySolo || track.solo);
-
-              return (
-                <div
-                  key={track.channel}
-                  className={`grid grid-cols-[34px_minmax(112px,144px)_minmax(145px,188px)_76px_minmax(72px,96px)_minmax(120px,1fr)_52px_48px] items-center gap-2.5 px-3 h-10 transition-colors ${
-                    track.armed
-                      ? 'bg-amber-500/[0.07]'
-                      : 'hover:bg-white/[0.025]'
-                  }`}
+      {/* Main Workspace: 16-Track Rack + Piano Roll Editor */}
+      <main className="flex-1 min-h-0 flex flex-col gap-2.5 px-4 py-3 overflow-hidden">
+        {workspaceView !== 'editor' && (
+          <div
+            className={`border border-white/[0.08] rounded-md bg-[#111419] overflow-y-auto studio-scroll ${
+              workspaceView === 'split' ? 'h-[36%] min-h-[148px] shrink-0' : 'flex-1 min-h-0'
+            }`}
+          >
+            {/* Rack Column Header */}
+            <div className="sticky top-0 z-10 grid grid-cols-[34px_minmax(128px,170px)_minmax(140px,184px)_76px_minmax(70px,94px)_minmax(110px,1fr)_52px_88px] items-center gap-2.5 px-3 py-2 bg-[#161a21] border-b border-white/[0.08] text-xs font-medium text-slate-400">
+              <span>Ch</span>
+              <span>Track &amp; Input</span>
+              <span>SoundFont Instrument</span>
+              <span>Mix</span>
+              <span>Level</span>
+              <span>Timeline Events</span>
+              <span className="text-right">Notes</span>
+              <span className="text-right">
+                <button
+                  type="button"
+                  onClick={() => sequencer.clearAllTracks()}
+                  className="text-slate-400 hover:text-red-400 transition-colors cursor-pointer"
+                  title="Clear all 16 tracks"
                 >
-                  {/* Channel Number */}
-                  <span className="font-mono-tabular text-xs text-slate-400">
-                    {String(track.channel + 1).padStart(2, '0')}
-                  </span>
+                  Reset
+                </button>
+              </span>
+            </div>
 
-                  {/* Track Name + Arm Toggle */}
-                  <div className="flex items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={(e) => sequencer.setTrackArmed(track.channel, !e.shiftKey)}
-                      title="Arm track for MIDI/QWERTY input (Shift+Click for multi-arm)"
-                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors shrink-0 cursor-pointer ${
-                        track.armed
-                          ? 'bg-amber-500 text-zinc-950 border-amber-400'
-                          : 'bg-[#191d25] text-slate-400 border-white/10 hover:text-white'
-                      }`}
-                    >
-                      Arm
-                    </button>
-                    <span className="text-xs font-medium text-slate-200 truncate" title={track.name}>
-                      {track.name}
-                    </span>
-                  </div>
+            {/* 16 Channel Rows */}
+            <div className="divide-y divide-white/[0.05]">
+              {tracks.map((track) => {
+                const anySolo = tracks.some((t) => t.solo);
+                const isAudible = !track.muted && (!anySolo || track.solo);
+                const isEditing = workspaceView !== 'rack' && editingChannel === track.channel;
 
-                  {/* SoundFont Instrument Dropdown */}
-                  <select
-                    aria-label={`Track ${track.channel + 1} Instrument`}
-                    value={track.instrumentId}
-                    onChange={(e) => sequencer.setTrackInstrument(track.channel, e.target.value)}
-                    className="bg-[#181c23] border border-white/10 rounded px-2 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer min-w-0"
+                return (
+                  <div
+                    key={track.channel}
+                    className={`grid grid-cols-[34px_minmax(128px,170px)_minmax(140px,184px)_76px_minmax(70px,94px)_minmax(110px,1fr)_52px_88px] items-center gap-2.5 px-3 h-10 transition-colors ${
+                      isEditing
+                        ? 'bg-amber-500/[0.11]'
+                        : track.armed
+                        ? 'bg-amber-500/[0.06]'
+                        : 'hover:bg-white/[0.025]'
+                    }`}
                   >
-                    {GM_INSTRUMENTS.map((inst) => (
-                      <option key={inst.id} value={inst.id}>
-                        {inst.name}
-                      </option>
-                    ))}
-                  </select>
+                    {/* Channel Number */}
+                    <span className="font-mono-tabular text-xs text-slate-400">
+                      {String(track.channel + 1).padStart(2, '0')}
+                    </span>
 
-                  {/* Mute / Solo */}
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => sequencer.toggleTrackMute(track.channel)}
-                      aria-pressed={track.muted}
-                      title="Mute track"
-                      className={`w-8 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
-                        track.muted
-                          ? 'bg-red-500/20 border-red-500/50 text-red-300'
-                          : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
-                      }`}
+                    {/* Track Name + Arm Toggle */}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={(e) => sequencer.setTrackArmed(track.channel, !e.shiftKey)}
+                        title="Arm track for MIDI/QWERTY input (Shift+Click for multi-arm)"
+                        className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors shrink-0 cursor-pointer ${
+                          track.armed
+                            ? 'bg-amber-500 text-zinc-950 border-amber-400'
+                            : 'bg-[#191d25] text-slate-400 border-white/10 hover:text-white'
+                        }`}
+                      >
+                        Arm
+                      </button>
+                      <TrackNameInput
+                        channel={track.channel}
+                        value={track.name}
+                        onCommit={(nextName) => sequencer.setTrackName(track.channel, nextName)}
+                      />
+                    </div>
+
+                    {/* SoundFont Instrument Dropdown */}
+                    <select
+                      aria-label={`Track ${track.channel + 1} Instrument`}
+                      value={track.instrumentId}
+                      onChange={(e) => sequencer.setTrackInstrument(track.channel, e.target.value)}
+                      className="bg-[#181c23] border border-white/10 rounded px-2 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer min-w-0"
                     >
-                      M
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => sequencer.toggleTrackSolo(track.channel)}
-                      aria-pressed={track.solo}
-                      title="Solo track"
-                      className={`w-8 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
-                        track.solo
-                          ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                          : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      S
-                    </button>
-                  </div>
+                      {GM_INSTRUMENTS.map((inst) => (
+                        <option key={inst.id} value={inst.id}>
+                          {inst.name}
+                        </option>
+                      ))}
+                    </select>
 
-                  {/* Volume Slider */}
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    {track.muted ? (
-                      <VolumeX className="w-3.5 h-3.5 text-red-400 shrink-0" />
-                    ) : (
-                      <Volume2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    )}
-                    <input
-                      type="range"
-                      aria-label={`Track ${track.channel + 1} Volume`}
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={track.volume}
-                      onChange={(e) => sequencer.setTrackVolume(track.channel, parseFloat(e.target.value))}
-                      className="studio-slider w-full min-w-0"
-                    />
-                  </div>
+                    {/* Mute / Solo */}
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => sequencer.toggleTrackMute(track.channel)}
+                        aria-pressed={track.muted}
+                        title="Mute track"
+                        className={`w-8 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          track.muted
+                            ? 'bg-red-500/20 border-red-500/50 text-red-300'
+                            : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        M
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sequencer.toggleTrackSolo(track.channel)}
+                        aria-pressed={track.solo}
+                        title="Solo track"
+                        className={`w-8 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          track.solo
+                            ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                            : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        S
+                      </button>
+                    </div>
 
-                  {/* Full-fidelity Canvas Note Timeline Strip */}
-                  <div className="min-w-0">
-                    <TrackTimelineCanvas
-                      notes={track.notes}
-                      totalRefDurationSec={transport.referenceDurationSec}
-                      playheadRatio={progressRatio}
-                      hasSongDuration={transport.totalDurationSec > 0}
-                      audible={isAudible}
-                      onSeekRatio={(ratio) => sequencer.seek(ratio * transport.totalDurationSec)}
-                    />
-                  </div>
+                    {/* Volume Slider */}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {track.muted ? (
+                        <VolumeX className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      )}
+                      <input
+                        type="range"
+                        aria-label={`Track ${track.channel + 1} Volume`}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={track.volume}
+                        onChange={(e) => sequencer.setTrackVolume(track.channel, parseFloat(e.target.value))}
+                        className="studio-slider w-full min-w-0"
+                      />
+                    </div>
 
-                  {/* Note Count */}
-                  <span className="font-mono-tabular text-xs text-slate-400 text-right">
-                    {track.notes.length}
-                  </span>
+                    {/* Full-fidelity Canvas Note Timeline Strip */}
+                    <div className="min-w-0">
+                      <TrackTimelineCanvas
+                        notes={track.notes}
+                        totalRefDurationSec={transport.referenceDurationSec}
+                        playheadRatio={progressRatio}
+                        hasSongDuration={transport.totalDurationSec > 0}
+                        audible={isAudible}
+                        onSeekRatio={(ratio) => sequencer.seek(ratio * transport.totalDurationSec)}
+                      />
+                    </div>
 
-                  {/* Clear Track */}
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => sequencer.clearTrack(track.channel)}
-                      disabled={track.notes.length === 0}
-                      aria-label={`Clear Track ${track.channel + 1}`}
-                      className="p-1 text-slate-500 hover:text-red-400 disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {/* Note Count */}
+                    <span className="font-mono-tabular text-xs text-slate-400 text-right">
+                      {track.notes.length}
+                    </span>
+
+                    {/* Edit & Clear Track */}
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingChannel(track.channel);
+                          if (workspaceView === 'rack') setWorkspaceView('split');
+                        }}
+                        className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                          isEditing
+                            ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                            : 'bg-[#191d25] border-white/10 text-slate-300 hover:text-white hover:border-white/25'
+                        }`}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sequencer.clearTrack(track.channel)}
+                        disabled={track.notes.length === 0}
+                        aria-label={`Clear Track ${track.channel + 1}`}
+                        className="p-1 text-slate-500 hover:text-red-400 disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
-        </div>
+        )}
+
+        {workspaceView !== 'rack' && (
+          <div className="flex-1 min-h-0">
+            <PianoRollEditor
+              sequencer={sequencer}
+              tracks={tracks}
+              editingChannel={editingChannel}
+              onChangeChannel={setEditingChannel}
+              playheadBeats={sequencer.getPlayheadBeats()}
+              bpm={transport.bpm}
+              quantizeGrid={transport.quantize}
+              onChangeQuantize={(grid) => sequencer.setQuantize(grid)}
+              onClose={() => setWorkspaceView('rack')}
+              onNotice={showNotice}
+            />
+          </div>
+        )}
       </main>
 
       {/* Bottom Interactive 3-Octave Piano Dock */}
@@ -902,7 +1062,7 @@ export default function App() {
         <div className="flex flex-wrap items-center justify-between gap-3 mb-2.5 text-xs">
           <div className="flex items-center gap-3 text-slate-300">
             <span className="font-medium text-white">
-              Track {primaryArmedTrack.channel + 1} · {activeInstrument.name}
+              {primaryArmedTrack.name} · {activeInstrument.name}
             </span>
             <span className="text-slate-500" aria-hidden="true">·</span>
             <span className="font-mono-tabular text-slate-400">
@@ -910,7 +1070,9 @@ export default function App() {
             </span>
             <span className="text-slate-500 hidden md:inline" aria-hidden="true">·</span>
             <span className="text-slate-400 hidden md:inline">
-              QWERTY: Z–M white, S D G H J black, [ / ] octave
+              {showQwertyLabels
+                ? "QWERTY: \\ – R⇧ white, A–# black, [ / ] octave"
+                : `MIDI Active: ${midiDevices[0].name}`}
             </span>
           </div>
 
@@ -967,7 +1129,9 @@ export default function App() {
 
         {/* 3-Octave Interactive Piano Keyboard */}
         <div
-          className="relative h-36 w-full bg-[#090b0e] border border-white/10 rounded overflow-hidden touch-none"
+          className={`relative w-full bg-[#090b0e] border border-white/10 rounded overflow-hidden touch-none ${
+            workspaceView === 'rack' ? 'h-40' : 'h-28'
+          }`}
           role="group"
           aria-label="Interactive 3-Octave Piano Keyboard"
         >
@@ -983,29 +1147,34 @@ export default function App() {
                   <button
                     key={key.midi}
                     type="button"
-                    aria-label={key.noteName}
+                    aria-label={qwertyHint ? `${key.noteName} (${qwertyHint})` : key.noteName}
                     onPointerDown={(e) => handlePianoPointerDown(key.midi, e)}
                     onPointerEnter={() => handlePianoPointerEnter(key.midi)}
-                    className={`relative flex-1 h-full border-r border-zinc-400/40 last:border-r-0 flex flex-col justify-end items-center pb-2 transition-colors duration-75 cursor-pointer ${
+                    className={`relative flex-1 h-full border-r border-zinc-400/40 last:border-r-0 flex flex-col justify-end items-center pb-1.5 transition-colors duration-75 cursor-pointer ${
                       isActive
                         ? 'bg-amber-300 text-zinc-950 shadow-inner'
-                        : 'bg-zinc-100 hover:bg-white text-zinc-600'
+                        : 'bg-zinc-100 hover:bg-white text-zinc-800'
                     }`}
                   >
-                    {qwertyHint && (
-                      <span
-                        className={`font-mono-tabular text-[11px] font-semibold mb-1 ${
-                          isActive ? 'text-zinc-950' : 'text-amber-700'
-                        }`}
-                      >
-                        {qwertyHint}
-                      </span>
-                    )}
-                    {isC && (
-                      <span className="font-mono-tabular text-[10px] font-medium opacity-75">
-                        {key.noteName}
-                      </span>
-                    )}
+                    <span
+                      className={`font-mono-tabular text-xs leading-none ${
+                        isC ? 'font-bold text-zinc-950' : 'font-semibold text-zinc-800'
+                      }`}
+                    >
+                      {key.noteName}
+                    </span>
+                    <span
+                      className={`font-mono-tabular text-[9px] leading-none mt-1 h-3 flex items-center ${
+                        qwertyHint
+                          ? isActive
+                            ? 'text-zinc-900 font-semibold'
+                            : 'text-zinc-500 font-medium'
+                          : 'opacity-0'
+                      }`}
+                      aria-hidden={!qwertyHint}
+                    >
+                      {qwertyHint ?? ''}
+                    </span>
                   </button>
                 );
               })}
@@ -1025,25 +1194,35 @@ export default function App() {
                 <button
                   key={key.midi}
                   type="button"
-                  aria-label={key.noteName}
+                  aria-label={qwertyHint ? `${key.noteName} (${qwertyHint})` : key.noteName}
                   onPointerDown={(e) => handlePianoPointerDown(key.midi, e)}
                   onPointerEnter={() => handlePianoPointerEnter(key.midi)}
                   style={{ left: `${leftPct}%`, width: `${blackWidthPct}%` }}
-                  className={`absolute top-0 h-[62%] z-10 rounded-b-sm border border-black/80 flex flex-col justify-end items-center pb-2 transition-colors duration-75 cursor-pointer ${
+                  className={`absolute top-0 h-[60%] z-10 rounded-b-sm border border-black/80 flex flex-col justify-end items-center pb-1.5 transition-colors duration-75 cursor-pointer ${
                     isActive
                       ? 'bg-amber-500 text-zinc-950'
-                      : 'bg-[#1b1f27] hover:bg-[#262b36] text-slate-300'
+                      : 'bg-[#1b1f27] hover:bg-[#262b36] text-white'
                   }`}
                 >
-                  {qwertyHint && (
-                    <span
-                      className={`font-mono-tabular text-[10px] font-semibold ${
-                        isActive ? 'text-zinc-950' : 'text-amber-400'
-                      }`}
-                    >
-                      {qwertyHint}
-                    </span>
-                  )}
+                  <span
+                    className={`font-mono-tabular text-[10.5px] font-semibold leading-none tracking-tight ${
+                      isActive ? 'text-zinc-950 font-bold' : 'text-slate-100'
+                    }`}
+                  >
+                    {key.noteName}
+                  </span>
+                  <span
+                    className={`font-mono-tabular text-[9px] leading-none mt-1 h-2.5 flex items-center ${
+                      qwertyHint
+                        ? isActive
+                          ? 'text-zinc-900 font-medium'
+                          : 'text-slate-400/80'
+                        : 'opacity-0'
+                    }`}
+                    aria-hidden={!qwertyHint}
+                  >
+                    {qwertyHint ?? ''}
+                  </span>
                 </button>
               );
             })}
