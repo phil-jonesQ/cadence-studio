@@ -118,6 +118,7 @@ export class SixteenTrackSequencer {
   private activeVisualTimeouts: number[] = [];
   private recordedInPass = false;
   private playRequestToken = 0;
+  private isPreparingPlay = false;
   private minArrangementBars = 8;
 
   private undoStack: Array<SequencerNote[][]> = [];
@@ -760,7 +761,7 @@ export class SixteenTrackSequencer {
   }
 
   public clearAllTracks(): void {
-    this.stop();
+    this.stop(true);
     const hasAnyNotes = this.tracks.some((t) => t.notes.length > 0);
     if (hasAnyNotes) {
       this.pushUndoSnapshot();
@@ -891,8 +892,10 @@ export class SixteenTrackSequencer {
       return;
     }
 
+    this.isPreparingPlay = true;
     void this.audio.prepareTracksForPlayback(targets, 1500).then(() => {
       if (this.playRequestToken === token && !this.isPlaying) {
+        this.isPreparingPlay = false;
         this.startPlaybackLoop();
       }
     });
@@ -915,6 +918,7 @@ export class SixteenTrackSequencer {
 
   public pause(): void {
     this.playRequestToken++;
+    this.isPreparingPlay = false;
     if (!this.isPlaying) {
       if (this.isRecording) {
         this.isRecording = false;
@@ -934,14 +938,18 @@ export class SixteenTrackSequencer {
     this.emit();
   }
 
-  public stop(): void {
+  public stop(resetToStart = false): void {
+    const wasActive = this.isPlaying || this.isRecording || this.isPreparingPlay;
     this.playRequestToken++;
+    this.isPreparingPlay = false;
     this.flushPendingRecordedNotes();
     this.isPlaying = false;
     this.isRecording = false;
-    this.playheadSec = 0;
-    this.lastScheduledSongSec = 0;
-    this.nextMetroBeat = 0;
+    if (resetToStart || !wasActive) {
+      this.playheadSec = 0;
+      this.lastScheduledSongSec = 0;
+      this.nextMetroBeat = 0;
+    }
     this.scheduledNoteIds.clear();
     this.stopSchedulerTimer();
     this.clearVisualTimeouts();
@@ -1092,7 +1100,7 @@ export class SixteenTrackSequencer {
       if (this.loopEnabled) {
         this.seek(0);
       } else {
-        this.stop();
+        this.stop(true);
         return;
       }
     }
@@ -1104,7 +1112,7 @@ export class SixteenTrackSequencer {
     const buffer = await file.arrayBuffer();
     const midi = new Midi(buffer);
 
-    this.stop();
+    this.stop(true);
     this.clearAllTracks();
 
     const baseFileName = file.name.replace(/\.(mid|midi)$/i, '').trim();
@@ -1202,7 +1210,7 @@ export class SixteenTrackSequencer {
   }
 
   public loadDemoArrangement(): void {
-    this.stop();
+    this.stop(true);
     this.clearAllTracks();
     this.projectName = 'Cadence Demo Groove';
     this.bpm = 116;

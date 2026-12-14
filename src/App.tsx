@@ -9,7 +9,6 @@ import {
   Download,
   FileAudio,
   FolderOpen,
-  Pause,
   Play,
   Plus,
   Repeat,
@@ -443,7 +442,7 @@ export default function App() {
       unsubVis();
       unsubSf();
       manager.destroy();
-      sequencer.stop();
+      sequencer.stop(true);
     };
   }, [audio, sequencer]);
 
@@ -1324,18 +1323,9 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => sequencer.pause()}
-            aria-label="Pause"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium bg-[#1d222b] text-slate-200 hover:bg-[#262c37] border border-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Pause className="w-3.5 h-3.5" />
-            Pause
-          </button>
-
-          <button
-            type="button"
             onClick={() => sequencer.stop()}
             aria-label="Stop"
+            title="Stop at cursor (press again while stopped to return to start)"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium bg-[#1d222b] text-slate-200 hover:bg-[#262c37] border border-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Square className="w-3.5 h-3.5 fill-current" />
@@ -1633,8 +1623,8 @@ export default function App() {
                     </button>
                   </div>
                 ) : (
-                  <span className="text-[11px] text-slate-500 hidden xl:inline">
-                    Click timeline to seek · Drag across tracks to select area (or Bar Ruler for all tracks)
+                  <span className="text-[11px] text-slate-500 hidden xl:inline truncate">
+                    Click to seek · Drag tracks or Bar Ruler to select
                   </span>
                 )}
               </div>
@@ -1697,7 +1687,7 @@ export default function App() {
 
             {/* Rack Synchronized Header Row: Left Channel Columns + Right Bar Ruler */}
             <div className="shrink-0 flex items-stretch bg-[#161a21] border-b border-white/[0.08]">
-              <div className="w-[540px] lg:w-[580px] shrink-0 grid grid-cols-[26px_minmax(118px,1fr)_142px_66px_68px_36px_74px] items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-400 border-r border-white/[0.08]">
+              <div className="w-[528px] xl:w-[584px] shrink-0 grid grid-cols-[22px_minmax(96px,1fr)_124px_56px_58px_36px_68px] items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-400 border-r border-white/[0.08]">
                 <span>Ch</span>
                 <span>Track &amp; Input</span>
                 <span>Instrument</span>
@@ -1775,14 +1765,14 @@ export default function App() {
             {/* Vertically Scrollable 16-Track Split Body */}
             <div className="flex-1 min-h-0 overflow-y-auto studio-scroll flex items-start">
               {/* Left Fixed Track Controls */}
-              <div className="w-[540px] lg:w-[580px] shrink-0 divide-y divide-white/[0.05] border-r border-white/[0.08]">
+              <div className="w-[528px] xl:w-[584px] shrink-0 divide-y divide-white/[0.05] border-r border-white/[0.08]">
                 {tracks.map((track) => {
                   const isEditing = workspaceView !== 'rack' && editingChannel === track.channel;
 
                   return (
                     <div
                       key={track.channel}
-                      className={`grid grid-cols-[26px_minmax(118px,1fr)_142px_66px_68px_36px_74px] items-center gap-2 px-3 h-10 transition-colors ${
+                      className={`grid grid-cols-[22px_minmax(96px,1fr)_124px_56px_58px_36px_68px] items-center gap-1.5 px-2.5 h-10 transition-colors ${
                         isEditing
                           ? 'bg-amber-500/[0.11]'
                           : track.armed
@@ -1796,7 +1786,7 @@ export default function App() {
                       </span>
 
                       {/* Arm + Inline Track Name */}
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1 min-w-0">
                         <button
                           type="button"
                           onClick={(e) => sequencer.setTrackArmed(track.channel, !e.shiftKey)}
@@ -1821,7 +1811,7 @@ export default function App() {
                         aria-label={`Track ${track.channel + 1} Instrument`}
                         value={track.instrumentId}
                         onChange={(e) => sequencer.setTrackInstrument(track.channel, e.target.value)}
-                        className="bg-[#181c23] border border-white/10 rounded px-1.5 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer min-w-0"
+                        className="bg-[#181c23] border border-white/10 rounded px-1.5 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer w-full min-w-0"
                       >
                         {GM_INSTRUMENTS.map((inst) => (
                           <option key={inst.id} value={inst.id}>
@@ -1837,7 +1827,7 @@ export default function App() {
                           onClick={() => sequencer.toggleTrackMute(track.channel)}
                           aria-pressed={track.muted}
                           title="Mute track"
-                          className={`w-7 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          className={`w-6 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
                             track.muted
                               ? 'bg-red-500/20 border-red-500/50 text-red-300'
                               : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
@@ -1850,7 +1840,7 @@ export default function App() {
                           onClick={() => sequencer.toggleTrackSolo(track.channel)}
                           aria-pressed={track.solo}
                           title="Solo track"
-                          className={`w-7 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          className={`w-6 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
                             track.solo
                               ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
                               : 'bg-[#191d25] border-white/10 text-slate-400 hover:text-white'
@@ -1892,7 +1882,7 @@ export default function App() {
                             setEditingChannel(track.channel);
                             if (workspaceView === 'rack') setWorkspaceView('split');
                           }}
-                          className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                          className={`px-1.5 py-0.5 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
                             isEditing
                               ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                               : 'bg-[#191d25] border-white/10 text-slate-300 hover:text-white hover:border-white/25'
@@ -1905,6 +1895,7 @@ export default function App() {
                           onClick={() => sequencer.clearTrack(track.channel)}
                           disabled={track.notes.length === 0}
                           aria-label={`Clear Track ${track.channel + 1}`}
+                          title="Clear track notes"
                           className="p-1 text-slate-500 hover:text-red-400 disabled:opacity-25 disabled:pointer-events-none transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
