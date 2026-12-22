@@ -16,7 +16,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { midiToNoteName } from './audio';
-import { QuantizeGrid, SequencerNote, SixteenTrackSequencer, TrackState } from './sequencer';
+import type { QuantizeGrid, SequencerBackend, SequencerNote, TrackState } from './engine/contracts';
 
 type EditorTool = 'select' | 'draw';
 
@@ -28,7 +28,7 @@ interface ClipboardNote {
 }
 
 interface PianoRollEditorProps {
-  sequencer: SixteenTrackSequencer;
+  sequencer: SequencerBackend;
   tracks: TrackState[];
   editingChannel: number;
   onChangeChannel: (channel: number) => void;

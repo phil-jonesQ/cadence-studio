@@ -1,0 +1,29 @@
+[package]
+name = "cadence-studio"
+version = "1.0.0"
+description = "Cadence Studio desktop application"
+authors = ["Cadence Studio"]
+edition = "2021"
+
+[lib]
+name = "cadence_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+cpal = "0.15"
+rustysynth = "1"
+rtrb = "0.3"
+serde = { version = "1", features = ["derive"] }
+midir = "0.10"
+midly = "0.5"
+
+[profile.dev.package.rustysynth]
+opt-level = 3
+
+[profile.dev.package.cpal]
+opt-level = 3

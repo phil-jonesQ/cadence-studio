@@ -22,21 +22,32 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { isTauri } from '@tauri-apps/api/core';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   GM_INSTRUMENTS,
-  LowLatencyAudioEngine,
-  SoundFontStatus,
   midiToNoteName,
 } from './audio';
-import { MidiDeviceInfo, MidiInputManager, QWERTY_KEY_MAP } from './midi';
+import { QWERTY_KEY_MAP } from './midi';
 import {
-  QuantizeGrid,
-  SectionClipboard,
-  SixteenTrackSequencer,
-  TrackState,
-  TransportSnapshot,
   getInstrumentById,
 } from './sequencer';
+import type {
+  AudioBackend,
+  AudioEngineStatus,
+  MidiDeviceInfo,
+  MidiInputBackend,
+  QuantizeGrid,
+  SectionClipboard,
+  SequencerBackend,
+  SoundFontStatus,
+  StudioBackend,
+  TrackState,
+  TransportSnapshot,
+} from './engine/contracts';
+import { installDesktopKeyboardGuards } from './engine/desktop-guards';
+import { WebStudioBackend } from './engine/web-backend';
+import { TauriRustBackend } from './engine/tauri-backend';
 import PianoRollEditor from './PianoRollEditor';
 import { version as appVersion } from '../package.json';
 
@@ -338,9 +349,8 @@ function ProjectNameInput({ value, onCommit }: ProjectNameInputProps) {
 }
 
 export default function App() {
-  const audioRef = useRef<LowLatencyAudioEngine | null>(null);
-  const sequencerRef = useRef<SixteenTrackSequencer | null>(null);
-  const midiRef = useRef<MidiInputManager | null>(null);
+  const backendRef = useRef<StudioBackend | null>(null);
+  const midiRef = useRef<MidiInputBackend | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const exportInputRef = useRef<HTMLInputElement | null>(null);
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -350,15 +360,13 @@ export default function App() {
   const pointerPressedNoteRef = useRef<number | null>(null);
   const isPointerDownRef = useRef(false);
 
-  if (!audioRef.current) {
-    audioRef.current = new LowLatencyAudioEngine();
+  if (!backendRef.current) {
+    backendRef.current = isTauri() ? new TauriRustBackend() : new WebStudioBackend();
   }
-  if (!sequencerRef.current) {
-    sequencerRef.current = new SixteenTrackSequencer(audioRef.current);
-  }
-
-  const audio = audioRef.current;
-  const sequencer = sequencerRef.current;
+  const backend = backendRef.current;
+  const audio: AudioBackend = backend.audio;
+  const sequencer: SequencerBackend = backend.sequencer;
+  const isDesktopApp = isTauri();
 
   const [tracks, setTracks] = useState<TrackState[]>(() => [...sequencer.getTracks()]);
   const [transport, setTransport] = useState<TransportSnapshot>(() => sequencer.getTransport());
@@ -369,6 +377,7 @@ export default function App() {
   const [selectedMidiDeviceId, setSelectedMidiDeviceId] = useState<string | 'all'>('all');
   const [masterVolume, setMasterVolume] = useState<number>(0.85);
   const [activeVoiceCount, setActiveVoiceCount] = useState<number>(0);
+  const [engineStatus, setEngineStatus] = useState<AudioEngineStatus>(() => audio.getEngineStatus());
   const [sfTick, setSfTick] = useState<number>(0);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
@@ -414,15 +423,26 @@ export default function App() {
     });
     const unsubSf = audio.subscribeStatus(() => {
       setSfTick((v) => v + 1);
+      setEngineStatus(audio.getEngineStatus());
     });
+    const unsubErrors = backend.subscribeErrors(showNotice);
 
-    const manager = new MidiInputManager({
-      onNoteOn: (note, velocity, source, midiChannel) => {
-        sequencer.handleLiveNoteOn(note, velocity, source === 'midi' ? midiChannel : undefined);
+    const manager = backend.createMidiInputBackend({
+      onNoteOn: (note, velocity, source, midiChannel, nativeRouted) => {
+        sequencer.handleLiveNoteOn(
+          note,
+          velocity,
+          source === 'midi' ? midiChannel : undefined,
+          nativeRouted
+        );
         setActiveVoiceCount(audio.getActiveVoiceCount());
       },
-      onNoteOff: (note) => {
-        sequencer.handleLiveNoteOff(note);
+      onNoteOff: (note, source, midiChannel, nativeRouted) => {
+        sequencer.handleLiveNoteOff(
+          note,
+          source === 'midi' ? midiChannel : undefined,
+          nativeRouted
+        );
         setActiveVoiceCount(audio.getActiveVoiceCount());
       },
       onOctaveChange: (oct) => setBaseOctave(oct),
@@ -430,21 +450,36 @@ export default function App() {
         setMidiDevices(devices);
         setMidiSupported(supported);
       },
+      onError: showNotice,
     });
     midiRef.current = manager;
     void manager.init();
 
-    // Preload default Track 1 instrument quietly
-    void audio.preloadInstrument(getInstrumentById(sequencer.getPrimaryArmedTrack().instrumentId));
+    const savedSoundFontPath = isDesktopApp
+      ? window.localStorage.getItem('cadence.lastSoundFontPath') ?? undefined
+      : undefined;
+    void backend
+      .initialize(savedSoundFontPath)
+      .then(() =>
+        audio.preloadInstrument(getInstrumentById(sequencer.getPrimaryArmedTrack().instrumentId))
+      )
+      .catch((error: unknown) => {
+        showNotice(
+          `Could not initialize audio: ${error instanceof Error ? error.message : String(error)}`
+        );
+      });
 
     return () => {
       unsubSeq();
       unsubVis();
       unsubSf();
+      unsubErrors();
       manager.destroy();
       sequencer.stop(true);
     };
-  }, [audio, sequencer]);
+  }, [audio, backend, isDesktopApp, sequencer, showNotice]);
+
+  useEffect(() => installDesktopKeyboardGuards(), []);
 
   // Real-time master waveform oscilloscope in header
   useEffect(() => {
@@ -569,10 +604,29 @@ export default function App() {
       return;
     }
     try {
-      const result = await sequencer.importMidiFile(file);
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      const result = await sequencer.importMidiFile(file.name, bytes);
       showNotice(`Loaded "${result.name}" · ${result.trackCount} active tracks · ${result.noteCount} notes`);
-    } catch {
-      showNotice('Could not parse the selected MIDI file.');
+    } catch (error) {
+      showNotice(
+        `Could not parse the selected MIDI file: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  };
+
+  const handleLoadSoundFont = async () => {
+    try {
+      const selectedPath = await openDialog({
+        title: 'Load SoundFont 2',
+        multiple: false,
+        filters: [{ name: 'SoundFont 2', extensions: ['sf2'] }],
+      });
+      if (typeof selectedPath !== 'string') return;
+      const soundFontName = await audio.loadSoundFont(selectedPath);
+      window.localStorage.setItem('cadence.lastSoundFontPath', selectedPath);
+      showNotice(`Loaded SoundFont "${soundFontName}".`);
+    } catch (error) {
+      showNotice(`Could not load .sf2: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
@@ -639,6 +693,11 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const createMidiExportBlob = async (title: string): Promise<Blob> => {
+    const bytes = await sequencer.exportMidiData(title);
+    return new Blob([Uint8Array.from(bytes).buffer], { type: 'audio/midi' });
+  };
+
   const confirmExportMidi = async (rawName: string) => {
     if (isSavingExport) return;
     const totalNotes = tracks.reduce((acc, t) => acc + t.notes.length, 0);
@@ -669,7 +728,7 @@ export default function App() {
           const chosenTitle =
             fileHandle.name.replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
           sequencer.setProjectName(chosenTitle);
-          const blob = sequencer.exportMidiBlob(chosenTitle);
+          const blob = await createMidiExportBlob(chosenTitle);
           const writable = await fileHandle.createWritable();
           await writable.write(blob);
           await writable.close();
@@ -686,7 +745,7 @@ export default function App() {
           const displayTitle =
             rawName.trim().replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
           sequencer.setProjectName(displayTitle);
-          const blob = sequencer.exportMidiBlob(displayTitle);
+          const blob = await createMidiExportBlob(displayTitle);
           triggerFallbackDownload(blob, suggestedFileName);
           setIsExportModalOpen(false);
           const blockedInFrame = err instanceof DOMException && err.name === 'SecurityError';
@@ -702,7 +761,7 @@ export default function App() {
       const displayTitle =
         rawName.trim().replace(/\.(mid|midi)$/i, '').trim() || cleanStem;
       sequencer.setProjectName(displayTitle);
-      const blob = sequencer.exportMidiBlob(displayTitle);
+      const blob = await createMidiExportBlob(displayTitle);
       triggerFallbackDownload(blob, suggestedFileName);
       setIsExportModalOpen(false);
       showNotice(`Saved "${suggestedFileName}" (${totalNotes} notes at ${transport.bpm} BPM).`);
@@ -1272,11 +1331,34 @@ export default function App() {
                 {Math.round(masterVolume * 100)}%
               </span>
             </div>
+            {isDesktopApp && (
+              <span
+                className="max-w-40 truncate text-[10px] text-slate-500"
+                title={`${engineStatus.outputDeviceName} · ${engineStatus.soundFontName}`}
+              >
+                {engineStatus.sampleRateHz
+                  ? `${(engineStatus.sampleRateHz / 1000).toFixed(1)} kHz WASAPI`
+                  : 'Starting audio'}
+                {' · '}
+                {engineStatus.soundFontLoaded ? engineStatus.soundFontName : 'Fallback Synth'}
+              </span>
+            )}
           </div>
         </div>
 
         {/* Zone 3: File & Session Actions */}
         <div className="flex items-center gap-2 shrink-0">
+          {isDesktopApp && (
+            <button
+              type="button"
+              onClick={() => void handleLoadSoundFont()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-300 hover:text-white bg-[#181c23] hover:bg-[#20252e] border border-white/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Choose a local SoundFont 2 file"
+            >
+              <FileAudio className="w-3.5 h-3.5" />
+              Load .sf2
+            </button>
+          )}
           <button
             type="button"
             onClick={() => sequencer.loadDemoArrangement()}
