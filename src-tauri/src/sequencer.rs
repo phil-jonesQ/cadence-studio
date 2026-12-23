@@ -1839,6 +1839,8 @@ fn update_transport_snapshot(
     position: crate::audio_engine::TransportPosition,
 ) -> TransportSnapshot {
     sync_playhead(project, position);
+    project.loop_enabled = position.loop_enabled;
+    project.metronome_enabled = position.metronome_enabled;
     project.transport_snapshot()
 }
 
@@ -2598,10 +2600,14 @@ mod tests {
                 bpm: audio_bpm,
                 playing,
                 recording: false,
+                loop_enabled: true,
+                metronome_enabled: false,
             };
 
         let first = update_transport_snapshot(&mut project, position_at(0.05, true, 120.0));
         assert_eq!(first.bpm, 96.0);
+        assert!(first.loop_enabled);
+        assert!(!first.metronome_enabled);
         assert_eq!(first.active_notes, vec![60]);
         assert_eq!(
             update_transport_snapshot(&mut project, position_at(0.15, true, 120.0)).active_notes,
