@@ -2062,6 +2062,7 @@ fn flush_recorded_notes(project: &mut ProjectState) -> Result<(), String> {
 #[derive(Default)]
 struct RawMidiChannel {
     program: u8,
+    volume: Option<u8>,
     notes: Vec<(u64, u64, u8, u8)>,
 }
 
@@ -2069,6 +2070,51 @@ struct RawMidiChannel {
 struct RawMidiTrack {
     name: Option<String>,
     channels: HashMap<u8, RawMidiChannel>,
+}
+
+fn midi_import_destination_channel(
+    source_channel: u8,
+    used_channels: &HashSet<u8>,
+) -> Result<u8, String> {
+    if source_channel == 9 {
+        return Ok(9);
+    }
+    if !used_channels.contains(&source_channel) {
+        return Ok(source_channel);
+    }
+    (0..TRACK_COUNT as u8)
+        .find(|channel| *channel != 9 && !used_channels.contains(channel))
+        .ok_or_else(|| "MIDI file has more than 16 independent note tracks".to_string())
+}
+
+fn merge_imported_midi_track(
+    target: &mut NativeTrack,
+    name: String,
+    program: u8,
+    volume: Option<f32>,
+    instrument_id: String,
+    notes: Vec<SequencerNote>,
+) {
+    target.name = name;
+    target.program = program;
+    if let Some(volume) = volume {
+        target.volume = volume.clamp(0.0, 1.0);
+    }
+    target.instrument_id = instrument_id;
+    target.notes.extend(notes);
+    sort_notes(target);
+}
+
+fn volume_from_midi_cc(value: u8) -> f32 {
+    value.min(127) as f32 / 127.0
+}
+
+fn initial_midi_volume(tick: u64, controller: u8, value: u8) -> Option<u8> {
+    (tick == 0 && controller == 7).then_some(value)
+}
+
+fn volume_to_midi_cc(volume: f32) -> u8 {
+    (volume.clamp(0.0, 1.0) * 127.0).floor() as u8
 }
 
 #[tauri::command]
@@ -2141,6 +2187,18 @@ pub fn midi_import(
                         MidiMessage::ProgramChange { program } => {
                             parsed.channels.entry(channel).or_default().program = program.as_int();
                         }
+                        MidiMessage::Controller { controller, value } => {
+                            if let Some(volume) =
+                                initial_midi_volume(tick, controller.as_int(), value.as_int())
+                            {
+                                parsed
+                                    .channels
+                                    .entry(channel)
+                                    .or_default()
+                                    .volume
+                                    .get_or_insert(volume);
+                            }
+                        }
                         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
                             pending
                                 .entry((channel, key.as_int()))
@@ -2199,17 +2257,8 @@ pub fn midi_import(
             if raw_channel.notes.is_empty() {
                 continue;
             }
-            let destination_channel = if source_channel == 9 && !used_channels.contains(&9) {
-                9
-            } else if source_channel != 9 && !used_channels.contains(&source_channel) {
-                source_channel
-            } else {
-                (0..TRACK_COUNT as u8)
-                    .find(|channel| *channel != 9 && !used_channels.contains(channel))
-                    .ok_or_else(|| {
-                        "MIDI file has more than 16 independent note tracks".to_string()
-                    })?
-            };
+            let destination_channel =
+                midi_import_destination_channel(source_channel, &used_channels)?;
             used_channels.insert(destination_channel);
             let name = midi_track
                 .name
@@ -2243,11 +2292,14 @@ pub fn midi_import(
                 note_count += 1;
             }
             let track = get_track_mut(&mut project, destination_channel)?;
-            track.name = safe_track_name(destination_channel, &name);
-            track.program = raw_channel.program;
-            track.instrument_id = instrument_id;
-            track.notes = imported_notes;
-            sort_notes(track);
+            merge_imported_midi_track(
+                track,
+                safe_track_name(destination_channel, &name),
+                raw_channel.program,
+                raw_channel.volume.map(volume_from_midi_cc),
+                instrument_id,
+                imported_notes,
+            );
         }
     }
     if let Some(channel) = used_channels.iter().copied().min() {
@@ -2346,6 +2398,17 @@ pub fn midi_export(
                 channel,
                 message: MidiMessage::ProgramChange {
                     program: u7::new(track.program),
+                },
+            },
+        ));
+        events.push((
+            0,
+            3,
+            TrackEventKind::Midi {
+                channel,
+                message: MidiMessage::Controller {
+                    controller: u7::new(7),
+                    value: u7::new(volume_to_midi_cc(track.volume)),
                 },
             },
         ));
@@ -2501,6 +2564,67 @@ mod tests {
     fn midi_tempo_changes_are_applied_at_their_tick() {
         let tempos = [(0, 500_000), (480, 1_000_000)];
         assert!((ticks_to_seconds(960, 480, &tempos) - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn midi_import_merges_repeated_drum_channel_tracks() {
+        let mut used_channels = HashSet::new();
+        let mut project = ProjectState::default();
+        for (start_time, note) in [(1.0, 42), (0.0, 36)] {
+            let channel = midi_import_destination_channel(9, &used_channels).unwrap();
+            assert_eq!(channel, 9);
+            used_channels.insert(channel);
+            merge_imported_midi_track(
+                &mut project.tracks[channel as usize],
+                "Drums".to_string(),
+                0,
+                None,
+                "standard_drum_kit".to_string(),
+                vec![SequencerNote {
+                    id: format!("drum-{note}"),
+                    note,
+                    velocity: 100,
+                    start_time,
+                    duration: 0.1,
+                    channel,
+                }],
+            );
+        }
+
+        assert_eq!(used_channels.len(), 1);
+        assert_eq!(
+            project.tracks[9]
+                .notes
+                .iter()
+                .map(|note| note.note)
+                .collect::<Vec<_>>(),
+            vec![36, 42]
+        );
+    }
+
+    #[test]
+    fn track_volume_round_trips_through_midi_cc7() {
+        let mut project = ProjectState::default();
+        assert_eq!(initial_midi_volume(1, 7, 64), None);
+        assert_eq!(initial_midi_volume(0, 10, 64), None);
+        for volume in [0.0, 0.37, 0.82, 1.0] {
+            let controller_value = volume_to_midi_cc(volume);
+            assert_eq!(
+                initial_midi_volume(0, 7, controller_value),
+                Some(controller_value)
+            );
+            let target = &mut project.tracks[0];
+            target.volume = 0.82;
+            merge_imported_midi_track(
+                target,
+                "Volume".to_string(),
+                0,
+                Some(volume_from_midi_cc(volume_to_midi_cc(volume))),
+                "gm_program_0".to_string(),
+                Vec::new(),
+            );
+            assert!((target.volume - volume).abs() < 1.0 / 127.0);
+        }
     }
 
     #[test]

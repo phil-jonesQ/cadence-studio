@@ -1576,6 +1576,11 @@ export default function App() {
               onChange={(e) => sequencer.setTrackInstrument(primaryArmedTrack.channel, e.target.value)}
               className="bg-[#181c23] border border-white/10 rounded px-2 py-1.5 text-xs text-white focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 cursor-pointer max-w-[180px] truncate"
             >
+              {!GM_INSTRUMENTS.some((inst) => inst.id === primaryArmedTrack.instrumentId) && (
+                <option value={primaryArmedTrack.instrumentId}>
+                  {getInstrumentById(primaryArmedTrack.instrumentId).name}
+                </option>
+              )}
               {GM_INSTRUMENTS.map((inst) => (
                 <option key={inst.id} value={inst.id}>
                   {inst.name} ({inst.category})
@@ -1895,6 +1900,11 @@ export default function App() {
                         onChange={(e) => sequencer.setTrackInstrument(track.channel, e.target.value)}
                         className="bg-[#181c23] border border-white/10 rounded px-1.5 py-1 text-xs text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500 truncate cursor-pointer w-full min-w-0"
                       >
+                        {!GM_INSTRUMENTS.some((inst) => inst.id === track.instrumentId) && (
+                          <option value={track.instrumentId}>
+                            {getInstrumentById(track.instrumentId).name}
+                          </option>
+                        )}
                         {GM_INSTRUMENTS.map((inst) => (
                           <option key={inst.id} value={inst.id}>
                             {inst.name}

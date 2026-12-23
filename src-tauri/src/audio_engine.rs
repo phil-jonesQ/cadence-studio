@@ -1724,13 +1724,13 @@ fn validate_channel(channel: u8) -> Result<(), String> {
 fn default_sound_font_path(app: &AppHandle) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join("resources").join("default.sf2"));
-        candidates.push(resource_dir.join("default.sf2"));
+        candidates.push(resource_dir.join("resources").join("FluidR3_GM.sf2"));
+        candidates.push(resource_dir.join("FluidR3_GM.sf2"));
     }
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources")
-            .join("default.sf2"),
+            .join("FluidR3_GM.sf2"),
     );
     candidates.into_iter().find(|path| path.is_file())
 }
@@ -1742,23 +1742,25 @@ pub async fn engine_initialize(
     sound_font_path: Option<String>,
 ) -> Result<EngineStatus, String> {
     state.initialize(app.clone())?;
-    let has_saved_path = sound_font_path.is_some();
-    let path = sound_font_path
-        .map(PathBuf::from)
+    let saved_path = sound_font_path.map(PathBuf::from);
+    let saved_path_missing = saved_path.as_ref().is_some_and(|path| !path.is_file());
+    let path = saved_path
+        .filter(|path| path.is_file())
         .or_else(|| default_sound_font_path(&app));
+    if saved_path_missing {
+        let message = if path.is_some() {
+            "The saved SoundFont file could not be found; loaded the bundled FluidR3_GM.sf2 instead"
+        } else {
+            "The saved SoundFont file could not be found and the bundled FluidR3_GM.sf2 is unavailable; using the fallback synth"
+        };
+        state.publish_error(&app, message.to_string());
+    }
     if let Some(path) = path {
-        if path.is_file() {
-            if let Err(error) = state
-                .load_sound_font(app.clone(), path.to_string_lossy().to_string())
-                .await
-            {
-                state.publish_error(&app, error);
-            }
-        } else if has_saved_path {
-            state.publish_error(
-                &app,
-                "The saved SoundFont file could not be found; using the fallback synth".to_string(),
-            );
+        if let Err(error) = state
+            .load_sound_font(app.clone(), path.to_string_lossy().to_string())
+            .await
+        {
+            state.publish_error(&app, error);
         }
     }
     state.initialize(app)

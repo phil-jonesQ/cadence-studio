@@ -55,7 +55,17 @@ function nextNoteId(): string {
 }
 
 export function getInstrumentById(id: string): InstrumentPreset {
-  return GM_INSTRUMENTS.find((inst) => inst.id === id) ?? GM_INSTRUMENTS[0];
+  const instrument = GM_INSTRUMENTS.find((inst) => inst.id === id);
+  if (instrument) return instrument;
+
+  const gmProgram = /^gm_program_(\d{1,3})$/.exec(id);
+  if (gmProgram) {
+    const program = Number(gmProgram[1]);
+    if (program >= 0 && program <= 127) {
+      return { ...findInstrumentByProgram(program), id, program };
+    }
+  }
+  return GM_INSTRUMENTS[0];
 }
 
 export class SixteenTrackSequencer implements SequencerBackend {
@@ -1162,6 +1172,11 @@ export class SixteenTrackSequencer implements SequencerBackend {
       const target = this.tracks[ch];
       const preset = findInstrumentByProgram(midiTrack.instrument.number ?? 0, isPercussion);
       target.instrumentId = preset.id;
+      const volumeChange = midiTrack.controlChanges[7]?.find((change) => change.ticks === 0);
+      if (volumeChange) {
+        target.volume = Math.max(0, Math.min(1, volumeChange.value));
+        this.audio.updateChannelMix(ch, target.volume, target.muted, target.solo);
+      }
       if (midiTrack.name && midiTrack.name.trim()) {
         target.name = midiTrack.name.trim().slice(0, 28);
       } else if (target.notes.length === 0) {
@@ -1207,6 +1222,7 @@ export class SixteenTrackSequencer implements SequencerBackend {
       midiTrack.channel = track.channel;
       const inst = getInstrumentById(track.instrumentId);
       midiTrack.instrument.number = inst.program;
+      midiTrack.addCC({ number: 7, value: track.volume, time: 0 });
 
       for (const n of track.notes) {
         midiTrack.addNote({

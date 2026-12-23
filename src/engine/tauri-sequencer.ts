@@ -223,6 +223,7 @@ export class TauriSequencerBackend extends SixteenTrackSequencer {
   }
 
   public override async exportMidiData(titleOverride?: string): Promise<number[]> {
+    await this.flushProjectSync();
     const result = await this.invokeCommand<MidiExportResponse>('midi_export', {
       title: titleOverride,
     });
