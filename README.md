@@ -61,8 +61,10 @@ For a repeatable PowerShell workflow that runs lint first, use:
 ```
 
 Each Tauri dev run and production build automatically increments the patch
-version and keeps the UI, Tauri app, and Rust package versions in sync. The
-top-left version label updates from that same version.
+version and keeps the UI, Tauri app, and Rust package versions in sync. Existing
+local MSI/NSIS installer versions are used as a floor, so a reset or branch
+switch cannot generate a lower version than an installer already built here.
+The top-left version label updates from that same version.
 
 The first Tauri dev run downloads and verifies the FluidR3 source archive,
 extracts `FluidR3_GM.sf2` to `src-tauri/resources/`, and loads it automatically.
@@ -98,6 +100,9 @@ src-tauri/target/release/bundle/
 ```
 
 Look in `msi/` for the MSI installer and `nsis/` for the NSIS setup executable.
+The PowerShell build script prints the exact versioned installers created by
+that run. Older installers remain in these folders, so use the paths it prints
+rather than choosing the highest version number present.
 Install one of those packages to test the packaged app, or run
 `src-tauri/target/release/cadence-studio.exe` to smoke-test the compiled
 application directly. Windows may show a SmartScreen warning for locally built,

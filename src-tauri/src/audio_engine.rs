@@ -113,8 +113,6 @@ pub(crate) struct TransportPosition {
     pub bpm: f64,
     pub playing: bool,
     pub recording: bool,
-    pub loop_enabled: bool,
-    pub metronome_enabled: bool,
 }
 
 struct TransportClock {
@@ -145,8 +143,6 @@ impl TransportClock {
             bpm: f64::from_bits(self.bpm_bits.load(Ordering::Acquire)),
             playing: self.playing.load(Ordering::Acquire),
             recording: self.recording.load(Ordering::Acquire),
-            loop_enabled: self.loop_enabled.load(Ordering::Acquire),
-            metronome_enabled: self.metronome_enabled.load(Ordering::Acquire),
         }
     }
 }

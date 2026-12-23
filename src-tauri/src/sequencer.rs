@@ -523,12 +523,13 @@ impl SequencerEngine {
             .map_err(|_| "Sequencer worker state is unavailable".to_string())?;
         if worker.is_none() {
             self.worker_stop.store(false, Ordering::Release);
+            let project = Arc::clone(&self.project);
             let transport_cache = Arc::clone(&self.transport_cache);
             let stop = Arc::clone(&self.worker_stop);
             *worker = Some(
                 thread::Builder::new()
                     .name("cadence-sequencer".to_string())
-                    .spawn(move || scheduler_loop(app, transport_cache, stop))
+                    .spawn(move || scheduler_loop(app, project, transport_cache, stop))
                     .map_err(|error| format!("Could not start sequencer: {error}"))?,
             );
         }
@@ -619,6 +620,7 @@ impl SequencerEngine {
 
 fn scheduler_loop(
     app: AppHandle,
+    project: Arc<Mutex<ProjectState>>,
     transport_cache: Arc<Mutex<TransportSnapshot>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -629,25 +631,16 @@ fn scheduler_loop(
         if last_transport_emit.elapsed() >= TELEMETRY_INTERVAL {
             let audio_state = app.state::<AudioEngine>();
             let position = audio_state.transport_position();
-            if let (Ok(position), Ok(mut transport)) = (position, transport_cache.lock()) {
+            if let (Ok(position), Ok(mut project)) = (position, project.lock()) {
                 let transport_changed =
                     last_playing != position.playing || last_recording != position.recording;
-                transport.playhead_sec = position.sample_pos as f64 / position.sample_rate as f64;
-                transport.bpm = position.bpm;
-                transport.is_playing = position.playing;
-                transport.is_recording = position.recording;
-                transport.loop_enabled = position.loop_enabled;
-                transport.metronome_enabled = position.metronome_enabled;
-                let total_beats = transport.playhead_sec * transport.bpm / 60.0;
-                transport.current_bar = (total_beats / 4.0).floor() as u32 + 1;
-                transport.current_beat = (total_beats % 4.0).floor() as u32 + 1;
-                if position.playing || transport_changed {
-                    let _ = app.emit(
-                        "studio://transport",
-                        TransportEvent {
-                            transport: transport.clone(),
-                        },
-                    );
+                let transport = update_transport_snapshot(&mut project, position);
+                drop(project);
+                if let Ok(mut cached_transport) = transport_cache.lock() {
+                    *cached_transport = transport.clone();
+                    if position.playing || transport_changed {
+                        let _ = app.emit("studio://transport", TransportEvent { transport });
+                    }
                 }
                 last_playing = position.playing;
                 last_recording = position.recording;
@@ -1841,6 +1834,14 @@ fn sync_playhead(project: &mut ProjectState, position: crate::audio_engine::Tran
     project.is_recording = position.recording;
 }
 
+fn update_transport_snapshot(
+    project: &mut ProjectState,
+    position: crate::audio_engine::TransportPosition,
+) -> TransportSnapshot {
+    sync_playhead(project, position);
+    project.transport_snapshot()
+}
+
 fn safe_project_name(name: &str) -> String {
     let name = name.trim().chars().take(64).collect::<String>();
     if name.is_empty() {
@@ -2317,6 +2318,13 @@ pub fn midi_import(
         }),
         None,
     )?;
+    audio.enqueue(
+        AudioCommand::Transport(TransportCommand::SetTempo {
+            bpm: snapshot.bpm,
+            position_beats: 0.0,
+        }),
+        None,
+    )?;
     for track in tracks {
         audio.enqueue(
             AudioCommand::ProgramChange {
@@ -2558,6 +2566,52 @@ mod tests {
 
         project.is_playing = false;
         assert!(project.transport_snapshot().active_notes.is_empty());
+    }
+
+    #[test]
+    fn transport_updates_active_notes_without_overwriting_project_tempo() {
+        let mut project = ProjectState::default();
+        project.bpm = 96.0;
+        project.reference_bpm = 96.0;
+        project.tracks[0].notes.extend([
+            SequencerNote {
+                id: "first".to_string(),
+                note: 60,
+                velocity: 100,
+                start_time: 0.0,
+                duration: 0.1,
+                channel: 0,
+            },
+            SequencerNote {
+                id: "second".to_string(),
+                note: 64,
+                velocity: 100,
+                start_time: 0.1,
+                duration: 0.1,
+                channel: 0,
+            },
+        ]);
+        let position_at =
+            |seconds: f64, playing: bool, audio_bpm: f64| crate::audio_engine::TransportPosition {
+                sample_pos: (seconds * 48_000.0) as u64,
+                sample_rate: 48_000,
+                bpm: audio_bpm,
+                playing,
+                recording: false,
+            };
+
+        let first = update_transport_snapshot(&mut project, position_at(0.05, true, 120.0));
+        assert_eq!(first.bpm, 96.0);
+        assert_eq!(first.active_notes, vec![60]);
+        assert_eq!(
+            update_transport_snapshot(&mut project, position_at(0.15, true, 120.0)).active_notes,
+            vec![64]
+        );
+        assert!(
+            update_transport_snapshot(&mut project, position_at(0.15, false, 120.0))
+                .active_notes
+                .is_empty()
+        );
     }
 
     #[test]
