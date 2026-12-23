@@ -1,6 +1,6 @@
 [package]
 name = "cadence-studio"
-version = "1.0.1"
+version = "1.0.4"
 description = "Cadence Studio desktop application"
 authors = ["Cadence Studio"]
 edition = "2021"
