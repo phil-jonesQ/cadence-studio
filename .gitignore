@@ -4,5 +4,9 @@ dist/
 coverage/
 .DS_Store
 *.log
+/src-tauri/target/
+/src-tauri/gen/schemas/
+/src-tauri/resources/FluidR3_GM.sf2
+/src-tauri/resources/FluidR3_GM.sf2.tmp
 .env*
 !.env.example

@@ -1,16 +1,11 @@
-export interface MidiDeviceInfo {
-  id: string;
-  name: string;
-  manufacturer: string;
-  state: string;
-}
+import type {
+  MidiDeviceInfo,
+  MidiInputBackend,
+  MidiPortInfo,
+  NoteEventCallbacks,
+} from './engine/contracts';
 
-export interface NoteEventCallbacks {
-  onNoteOn: (note: number, velocity: number, source: 'midi' | 'qwerty' | 'pointer', midiChannel?: number) => void;
-  onNoteOff: (note: number, source: 'midi' | 'qwerty' | 'pointer', midiChannel?: number) => void;
-  onOctaveChange?: (octave: number) => void;
-  onDevicesChange?: (devices: MidiDeviceInfo[], supported: boolean, error?: string) => void;
-}
+export type { MidiDeviceInfo, MidiPortInfo, NoteEventCallbacks } from './engine/contracts';
 
 export interface QwertyKeyMapping {
   code: string;
@@ -65,16 +60,18 @@ function resolveQwertyMapping(e: KeyboardEvent): QwertyKeyMapping | undefined {
   return QWERTY_BY_CODE.get(e.code);
 }
 
-export class MidiInputManager {
+export class MidiInputManager implements MidiInputBackend {
   private midiAccess: MIDIAccess | null = null;
   private callbacks: NoteEventCallbacks;
   private baseOctave = 4;
   private qwertyVelocity = 104;
   private activeQwertyNotes = new Map<string, number>();
+  private keyboardInitialized = false;
   private boundKeyDown: (e: KeyboardEvent) => void;
   private boundKeyUp: (e: KeyboardEvent) => void;
   private boundBlur: () => void;
   private selectedDeviceId: string | 'all' = 'all';
+  private selectedOutputId: string | null = null;
 
   constructor(callbacks: NoteEventCallbacks) {
     this.callbacks = callbacks;
@@ -84,9 +81,7 @@ export class MidiInputManager {
   }
 
   public async init(): Promise<void> {
-    window.addEventListener('keydown', this.boundKeyDown);
-    window.addEventListener('keyup', this.boundKeyUp);
-    window.addEventListener('blur', this.boundBlur);
+    this.initKeyboard();
 
     if (!('requestMIDIAccess' in navigator)) {
       this.callbacks.onDevicesChange?.([], false, 'Web MIDI API is not supported in this browser');
@@ -105,10 +100,21 @@ export class MidiInputManager {
     }
   }
 
+  public initKeyboard(): void {
+    if (this.keyboardInitialized) return;
+    window.addEventListener('keydown', this.boundKeyDown, true);
+    window.addEventListener('keyup', this.boundKeyUp, true);
+    window.addEventListener('blur', this.boundBlur);
+    this.keyboardInitialized = true;
+  }
+
   public destroy(): void {
-    window.removeEventListener('keydown', this.boundKeyDown);
-    window.removeEventListener('keyup', this.boundKeyUp);
-    window.removeEventListener('blur', this.boundBlur);
+    if (this.keyboardInitialized) {
+      window.removeEventListener('keydown', this.boundKeyDown, true);
+      window.removeEventListener('keyup', this.boundKeyUp, true);
+      window.removeEventListener('blur', this.boundBlur);
+      this.keyboardInitialized = false;
+    }
     this.releaseAllQwerty();
 
     if (this.midiAccess) {
@@ -139,6 +145,64 @@ export class MidiInputManager {
 
   public getSelectedDeviceId(): string | 'all' {
     return this.selectedDeviceId;
+  }
+
+  public listPorts(): MidiPortInfo[] {
+    if (!this.midiAccess) return [];
+    const inputs = Array.from(this.midiAccess.inputs.values()).map((port) => ({
+      id: port.id,
+      name: port.name || 'USB MIDI Device',
+      manufacturer: port.manufacturer || 'Generic',
+      state: port.state,
+      direction: 'input' as const,
+    }));
+    const outputs = Array.from(this.midiAccess.outputs.values()).map((port) => ({
+      id: port.id,
+      name: port.name || 'USB MIDI Device',
+      manufacturer: port.manufacturer || 'Generic',
+      state: port.state,
+      direction: 'output' as const,
+    }));
+    return [...inputs, ...outputs];
+  }
+
+  public setSelectedOutputId(deviceId: string | null): void {
+    if (deviceId !== null && !this.midiAccess?.outputs.has(deviceId)) {
+      throw new Error(`MIDI output "${deviceId}" is not available`);
+    }
+    this.selectedOutputId = deviceId;
+  }
+
+  public getSelectedOutputId(): string | null {
+    return this.selectedOutputId;
+  }
+
+  public sendNoteOn(channel: number, note: number, velocity: number): void {
+    this.sendOutputMessage(0x90, channel, note, velocity);
+  }
+
+  public sendNoteOff(channel: number, note: number): void {
+    this.sendOutputMessage(0x80, channel, note, 0);
+  }
+
+  private sendOutputMessage(command: number, channel: number, note: number, velocity: number): void {
+    if (!this.midiAccess || !this.selectedOutputId) {
+      throw new Error('No MIDI output is selected');
+    }
+    if (!Number.isInteger(channel) || channel < 0 || channel > 15) {
+      throw new RangeError('MIDI channel must be between 0 and 15');
+    }
+    if (!Number.isInteger(note) || note < 0 || note > 127) {
+      throw new RangeError('MIDI note must be between 0 and 127');
+    }
+    if (!Number.isInteger(velocity) || velocity < 0 || velocity > 127) {
+      throw new RangeError('MIDI velocity must be between 0 and 127');
+    }
+    const output = this.midiAccess.outputs.get(this.selectedOutputId);
+    if (!output || output.state !== 'connected') {
+      throw new Error(`MIDI output "${this.selectedOutputId}" is disconnected`);
+    }
+    output.send([command | channel, note, velocity]);
   }
 
   private attachMidiListeners(): void {

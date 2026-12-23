@@ -1,23 +1,11 @@
-export interface InstrumentPreset {
-  id: string;
-  name: string;
-  program: number;
-  category: 'Piano' | 'Organ' | 'Guitar' | 'Bass' | 'Strings' | 'Brass' | 'Wind' | 'Synth' | 'Drums';
-  soundfontSlug: string;
-  isDrum?: boolean;
-  adsr: {
-    attack: number;
-    decay: number;
-    sustain: number;
-    release: number;
-  };
-  synth: {
-    type: OscillatorType;
-    detuneCents: number;
-    filterHz: number;
-    subOsc?: boolean;
-  };
-}
+import type {
+  AudioBackend,
+  AudioEngineStatus,
+  InstrumentPreset,
+  SoundFontStatus,
+} from './engine/contracts';
+
+export type { InstrumentPreset, SoundFontStatus } from './engine/contracts';
 
 export const GM_INSTRUMENTS: InstrumentPreset[] = [
   {
@@ -209,15 +197,13 @@ interface ActiveVoice {
   stop: (releaseTime?: number) => void;
 }
 
-export type SoundFontStatus = 'idle' | 'loading' | 'ready' | 'fallback';
-
 const MAX_POLYPHONY = 24;
 const SOUNDFONT_CDNS = [
   'https://gleitz.github.io/midi-js-soundfonts/MusyngKite',
   'https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM',
 ];
 
-export class LowLatencyAudioEngine {
+export class LowLatencyAudioEngine implements AudioBackend {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
@@ -293,6 +279,20 @@ export class LowLatencyAudioEngine {
     return this.ensureContext().currentTime;
   }
 
+  public getEngineStatus(): AudioEngineStatus {
+    return {
+      backend: 'web',
+      sampleRateHz: this.ctx?.sampleRate ?? null,
+      outputDeviceName: 'Browser Audio',
+      soundFontLoaded: this.rawSoundfonts.size > 0,
+      soundFontName: this.rawSoundfonts.size > 0 ? 'Web SoundFonts' : 'Built-in Synth',
+    };
+  }
+
+  public async loadSoundFont(_path: string): Promise<string> {
+    throw new Error('Loading a local SoundFont is only available in the desktop app.');
+  }
+
   public getActiveVoiceCount(): number {
     return this.activeVoices.size;
   }
@@ -336,6 +336,8 @@ export class LowLatencyAudioEngine {
       this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.01);
     }
   }
+
+  public setProgram(_channel: number, _program: number): void {}
 
   public updateChannelMix(channel: number, volume: number, muted: boolean, solo: boolean): void {
     if (channel < 0 || channel > 15) return;

@@ -1,63 +1,28 @@
 import { Midi } from '@tonejs/midi';
 import {
   GM_INSTRUMENTS,
-  InstrumentPreset,
-  LowLatencyAudioEngine,
   findInstrumentByProgram,
 } from './audio';
+import type {
+  AudioBackend,
+  InstrumentPreset,
+  QuantizeGrid,
+  SectionClipboard,
+  SectionClipboardItem,
+  SequencerBackend,
+  SequencerNote,
+  TrackState,
+  TransportSnapshot,
+} from './engine/contracts';
 
-export interface SequencerNote {
-  id: string;
-  note: number;
-  velocity: number; // 0..127
-  startTime: number; // seconds at referenceBpm
-  duration: number; // seconds at referenceBpm
-  channel: number; // 0..15
-}
-
-export interface TrackState {
-  channel: number;
-  name: string;
-  instrumentId: string;
-  volume: number;
-  muted: boolean;
-  solo: boolean;
-  armed: boolean;
-  notes: SequencerNote[];
-}
-
-export type QuantizeGrid = 'off' | '1/4' | '1/8' | '1/16' | '1/32';
-
-export interface SectionClipboardItem {
-  channel: number;
-  note: number;
-  velocity: number;
-  offsetBeats: number;
-  durationBeats: number;
-}
-
-export interface SectionClipboard {
-  spanBeats: number;
-  allTracks: boolean;
-  sourceChannel: number;
-  items: SectionClipboardItem[];
-}
-
-export interface TransportSnapshot {
-  projectName: string;
-  isPlaying: boolean;
-  isRecording: boolean;
-  playheadSec: number;
-  totalDurationSec: number;
-  referenceDurationSec: number;
-  arrangementBars: number;
-  bpm: number;
-  metronomeEnabled: boolean;
-  quantize: QuantizeGrid;
-  loopEnabled: boolean;
-  currentBar: number;
-  currentBeat: number;
-}
+export type {
+  QuantizeGrid,
+  SectionClipboard,
+  SectionClipboardItem,
+  SequencerNote,
+  TrackState,
+  TransportSnapshot,
+} from './engine/contracts';
 
 interface PendingRecordedNote {
   note: number;
@@ -90,11 +55,21 @@ function nextNoteId(): string {
 }
 
 export function getInstrumentById(id: string): InstrumentPreset {
-  return GM_INSTRUMENTS.find((inst) => inst.id === id) ?? GM_INSTRUMENTS[0];
+  const instrument = GM_INSTRUMENTS.find((inst) => inst.id === id);
+  if (instrument) return instrument;
+
+  const gmProgram = /^gm_program_(\d{1,3})$/.exec(id);
+  if (gmProgram) {
+    const program = Number(gmProgram[1]);
+    if (program >= 0 && program <= 127) {
+      return { ...findInstrumentByProgram(program), id, program };
+    }
+  }
+  return GM_INSTRUMENTS[0];
 }
 
-export class SixteenTrackSequencer {
-  private audio: LowLatencyAudioEngine;
+export class SixteenTrackSequencer implements SequencerBackend {
+  private audio: AudioBackend;
   private tracks: TrackState[];
   private projectName = 'Untitled Session';
   private bpm = 120;
@@ -114,6 +89,8 @@ export class SixteenTrackSequencer {
   private scheduledNoteIds = new Set<string>();
   private activePlaybackNotes = new Map<number, number>(); // midiNote -> refCount
   private activeLiveNotes = new Map<number, number>(); // midiNote -> refCount
+  private nativeActiveNotes = new Set<number>();
+  private nativeTransport: TransportSnapshot | null = null;
   private pendingRecordedNotes = new Map<number, PendingRecordedNote>();
   private activeVisualTimeouts: number[] = [];
   private recordedInPass = false;
@@ -127,7 +104,7 @@ export class SixteenTrackSequencer {
   private listeners = new Set<() => void>();
   private visualListeners = new Set<() => void>();
 
-  constructor(audio: LowLatencyAudioEngine) {
+  constructor(audio: AudioBackend) {
     this.audio = audio;
     this.tracks = Array.from({ length: 16 }, (_, ch) => ({
       channel: ch,
@@ -173,7 +150,7 @@ export class SixteenTrackSequencer {
   }
 
   public getActiveVisualNotes(): Set<number> {
-    const result = new Set<number>();
+    const result = new Set<number>(this.nativeActiveNotes);
     for (const [note, count] of this.activeLiveNotes) {
       if (count > 0) result.add(note);
     }
@@ -184,6 +161,15 @@ export class SixteenTrackSequencer {
   }
 
   public getTransport(): TransportSnapshot {
+    if (this.nativeTransport) {
+      return {
+        ...this.nativeTransport,
+        projectName: this.projectName,
+        referenceDurationSec: this.getReferenceDurationSec(),
+        totalDurationSec: this.getTotalDurationSec(),
+        arrangementBars: this.getArrangementBars(),
+      };
+    }
     const referenceDurationSec = this.getReferenceDurationSec();
     const totalDurationSec = referenceDurationSec * (this.referenceBpm / this.bpm);
     const beatSec = 60 / this.bpm;
@@ -255,11 +241,49 @@ export class SixteenTrackSequencer {
   }
 
   public getPlayheadBeats(): number {
-    return (this.playheadSec * this.bpm) / 60;
+    const transport = this.getTransport();
+    return (transport.playheadSec * transport.bpm) / 60;
   }
 
   public seekBeats(beats: number): void {
-    this.seek((Math.max(0, beats) * 60) / this.bpm);
+    this.seek((Math.max(0, beats) * 60) / this.getTransport().bpm);
+  }
+
+  public replaceNativeProject(snapshot: {
+    projectName: string;
+    bpm: number;
+    referenceBpm: number;
+    arrangementBars: number;
+    tracks: TrackState[];
+  }): void {
+    this.projectName = snapshot.projectName;
+    this.bpm = snapshot.bpm;
+    this.referenceBpm = snapshot.referenceBpm;
+    this.minArrangementBars = snapshot.arrangementBars;
+    this.tracks = snapshot.tracks.map((track) => ({
+      ...track,
+      notes: track.notes.map((note) => ({ ...note })),
+    }));
+    this.scheduledNoteIds.clear();
+    this.emit();
+  }
+
+  public replaceNativeTransport(snapshot: TransportSnapshot): void {
+    this.nativeTransport = { ...snapshot };
+    this.isPlaying = snapshot.isPlaying;
+    this.isRecording = snapshot.isRecording;
+    this.playheadSec = snapshot.playheadSec;
+    this.bpm = snapshot.bpm;
+    this.metronomeEnabled = snapshot.metronomeEnabled;
+    this.loopEnabled = snapshot.loopEnabled;
+    this.quantize = snapshot.quantize;
+    this.emit();
+    this.emitVisuals();
+  }
+
+  public setNativeActiveNotes(notes: Iterable<number>): void {
+    this.nativeActiveNotes = new Set(notes);
+    this.emitVisuals();
   }
 
   private captureNotesSnapshot(): SequencerNote[][] {
@@ -309,9 +333,8 @@ export class SixteenTrackSequencer {
   public auditionNote(channel: number, note: number, velocity = 100, durationMs = 170): void {
     const track = this.tracks[channel];
     if (!track) return;
-    const ctx = this.audio.ensureContext();
     const inst = getInstrumentById(track.instrumentId);
-    const start = ctx.currentTime;
+    const start = this.audio.getCurrentTime();
     this.audio.noteOn(channel, note, velocity, inst, start);
     this.audio.noteOff(channel, note, start + durationMs / 1000);
   }
@@ -698,6 +721,7 @@ export class SixteenTrackSequencer {
     if (!track) return;
     track.instrumentId = instrumentId;
     const inst = getInstrumentById(instrumentId);
+    this.audio.setProgram(channel, inst.program);
     void this.audio.preloadInstrument(inst);
     this.emit();
   }
@@ -776,7 +800,7 @@ export class SixteenTrackSequencer {
   }
 
   public handleLiveNoteOn(note: number, velocity: number, sourceChannel?: number): void {
-    this.audio.ensureContext();
+    this.audio.getCurrentTime();
     this.activeLiveNotes.set(note, (this.activeLiveNotes.get(note) ?? 0) + 1);
     this.emitVisuals();
 
@@ -876,7 +900,7 @@ export class SixteenTrackSequencer {
   }
 
   public play(): void {
-    this.audio.ensureContext();
+    this.audio.getCurrentTime();
     if (this.isPlaying) return;
 
     const token = ++this.playRequestToken;
@@ -1029,8 +1053,7 @@ export class SixteenTrackSequencer {
     this.lastTickPerformanceMs = nowPerf;
     this.playheadSec += deltaSec;
 
-    const ctx = this.audio.ensureContext();
-    const ctxNow = ctx.currentTime;
+    const ctxNow = this.audio.getCurrentTime();
     const lookaheadSec = 0.12;
     const windowStart = this.lastScheduledSongSec;
     const windowEnd = this.playheadSec + lookaheadSec;
@@ -1108,14 +1131,16 @@ export class SixteenTrackSequencer {
     this.emit();
   }
 
-  public async importMidiFile(file: File): Promise<{ trackCount: number; noteCount: number; name: string }> {
-    const buffer = await file.arrayBuffer();
-    const midi = new Midi(buffer);
+  public async importMidiFile(
+    fileName: string,
+    bytes: number[]
+  ): Promise<{ trackCount: number; noteCount: number; name: string }> {
+    const midi = new Midi(Uint8Array.from(bytes).buffer);
 
     this.stop(true);
     this.clearAllTracks();
 
-    const baseFileName = file.name.replace(/\.(mid|midi)$/i, '').trim();
+    const baseFileName = fileName.replace(/\.(mid|midi)$/i, '').trim();
     const headerTitle = midi.header.name?.trim();
     this.projectName = (headerTitle || baseFileName || 'Imported Session').slice(0, 64);
 
@@ -1147,6 +1172,11 @@ export class SixteenTrackSequencer {
       const target = this.tracks[ch];
       const preset = findInstrumentByProgram(midiTrack.instrument.number ?? 0, isPercussion);
       target.instrumentId = preset.id;
+      const volumeChange = midiTrack.controlChanges[7]?.find((change) => change.ticks === 0);
+      if (volumeChange) {
+        target.volume = Math.max(0, Math.min(1, volumeChange.value));
+        this.audio.updateChannelMix(ch, target.volume, target.muted, target.solo);
+      }
       if (midiTrack.name && midiTrack.name.trim()) {
         target.name = midiTrack.name.trim().slice(0, 28);
       } else if (target.notes.length === 0) {
@@ -1175,10 +1205,10 @@ export class SixteenTrackSequencer {
     }
 
     this.emit();
-    return { trackCount: usedChannels, noteCount: totalNotes, name: file.name };
+    return { trackCount: usedChannels, noteCount: totalNotes, name: fileName };
   }
 
-  public exportMidiBlob(titleOverride?: string): Blob {
+  public exportMidiData(titleOverride?: string): number[] | Promise<number[]> {
     const midi = new Midi();
     const exportTitle = (titleOverride?.trim() || this.projectName).slice(0, 64);
     midi.header.name = exportTitle;
@@ -1192,6 +1222,7 @@ export class SixteenTrackSequencer {
       midiTrack.channel = track.channel;
       const inst = getInstrumentById(track.instrumentId);
       midiTrack.instrument.number = inst.program;
+      midiTrack.addCC({ number: 7, value: track.volume, time: 0 });
 
       for (const n of track.notes) {
         midiTrack.addNote({
@@ -1206,7 +1237,7 @@ export class SixteenTrackSequencer {
     const bytes = midi.toArray();
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
-    return new Blob([copy.buffer], { type: 'audio/midi' });
+    return Array.from(copy);
   }
 
   public loadDemoArrangement(): void {
